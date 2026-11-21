@@ -1,6 +1,36 @@
 # Changelog
 
-## [2026.11.2] - 2026-11-20
+## [Unreleased]
+
+### Features
+
+-   Remove Zone on the classic and v2 dashboards opens a confirmation dialog
+    for the selected zone. Before, it opened the separate zone removal page,
+    where you had to pick the zone again. A failed removal shows an error in
+    the dialog. `POST /domain/remove` returns JSON when the request asks for
+    `application/json`. Form posts still redirect to the dashboard.
+    (`#1938`)
+
+### Bug Fixes
+
+-   The Catalog Member Zones card shows again on Producer catalog zone pages.
+    It had been placed inside the hidden unsaved-changes banner, so it never
+    appeared. (`#1936`)
+-   On the Server Configuration page, each setting name now links to the
+    setting's entry in the PowerDNS Authoritative settings reference. Before,
+    it opened a documentation search for the name. Leading digits are dropped
+    from the anchor to match the reference's heading anchors, so `8bit-dns`
+    links to `#bit-dns`.
+
+### Documentation
+
+-   The systemd examples for Gunicorn with Apache and with Nginx now use
+    `Type=notify` and let systemd create `/run/powerdns-admin` with
+    `RuntimeDirectory=`. They drop the PID file, the redundant `ExecStop`, and
+    the `tmpfiles.d` step. The Nginx example now runs as the `pdnsa` user
+    instead of `pdns`, matching the Apache example. (`#1966`)
+
+## 2026.11.2 - 2026-11-20 (internal)
 
 ### Security
 
@@ -529,3 +559,11 @@
 -   API responses no longer serialize an API key's bcrypt hash: `ApiKeySchema` dropped its `key` field, so only the one-time key-creation response can expose key material.
 -   New API keys are no longer written to the application log in bcrypt-hashed form at creation time.
 -   The profile-image endpoint no longer serves an uploaded image with an undefined content-type when its signature isn't recognized; unrecognized uploads now get an explicit `application/octet-stream` fallback instead of a browser-sniffable one.
+
+[Unreleased]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v2026.11.1...dev
+[2026.11.1]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v2026.11.0...v2026.11.1
+[2026.11.0]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v2026.08.1...v2026.11.0
+[2026.08.1]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v0.6.1...v2026.08.1
+[0.6.1]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v0.5.1...v0.6.0
+[0.5.1]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v0.4.2...v0.5.1
