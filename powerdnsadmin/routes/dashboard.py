@@ -1,25 +1,37 @@
 import datetime
 import json
 from collections import namedtuple
-from flask import Blueprint, render_template, url_for, current_app, request, jsonify, redirect, g, session, abort
-from flask_login import login_required, current_user, login_manager
+from typing import ClassVar
+
+from flask import (
+    Blueprint,
+    abort,
+    current_app,
+    g,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from flask_login import current_user, login_manager, login_required
 from sqlalchemy import not_
 from sqlalchemy.orm import joinedload
 
-from ..lib.utils import pretty_domain_name
+from powerdnsadmin.lib.utc import utc_now_naive
 
-from ..decorators import (
-    can_access_domain, can_configure_dnssec, operator_role_required)
-from ..models.user import User, Anonymous
+from ..decorators import can_access_domain, can_configure_dnssec, operator_role_required
+from ..lib.utils import pretty_domain_name
 from ..models.account import Account
 from ..models.account_user import AccountUser
-from ..models.domain import Domain
-from ..models.dnssec_rollover import DnssecRollover, DnssecRolloverKey
-from ..models.domain_user import DomainUser
-from ..models.setting import Setting
-from ..models.history import History
-from ..models.server import Server
 from ..models.base import db
+from ..models.dnssec_rollover import DnssecRollover, DnssecRolloverKey
+from ..models.domain import Domain
+from ..models.domain_user import DomainUser
+from ..models.history import History
+from ..models.setting import Setting
+from ..models.user import Anonymous
 from ..services.dnssec import check_parent_ds, dnssec_key_identity
 
 dashboard_bp = Blueprint('dashboard',
@@ -374,14 +386,14 @@ class ZoneTabs:
     If no filter is present, the tab will show zones that are not matched by any other tab filter.
     """
 
-    tabs = {
+    tabs: ClassVar = {
         'forward': TabInfo("", None),
         'reverse_ipv4': TabInfo("in-addr.arpa", '%.in-addr.arpa'),
         'reverse_ipv6': TabInfo("ip6.arpa", '%.ip6.arpa'),
     }
     """Dict of unique tab id to a TabInfo."""
 
-    order = ['forward', 'reverse_ipv4', 'reverse_ipv6']
+    order: ClassVar = ['forward', 'reverse_ipv4', 'reverse_ipv6']
     """List of tab ids in the order they will appear."""
 
 
@@ -485,8 +497,8 @@ def domains_custom(tab_id):
 
     order_by = []
     for i in range(len(columns)):
-        column_index = request.args.get("order[{0}][column]".format(i))
-        sort_direction = request.args.get("order[{0}][dir]".format(i))
+        column_index = request.args.get(f"order[{i}][column]")
+        sort_direction = request.args.get(f"order[{i}][dir]")
         if column_index is None:
             break
         if sort_direction != "asc" and sort_direction != "desc":
@@ -605,7 +617,7 @@ def domains_v2(tab_id):
     order_index = 0
     while True:
         column_arg = request.args.get(
-            'order[{0}][column]'.format(order_index))
+            f'order[{order_index}][column]')
         if column_arg is None:
             break
         try:
@@ -614,7 +626,7 @@ def domains_v2(tab_id):
             column = None
         if column is not None:
             direction = request.args.get(
-                'order[{0}][dir]'.format(order_index), 'asc')
+                f'order[{order_index}][dir]', 'asc')
             order_by.append(column.desc() if direction == 'desc' else column.asc())
         order_index += 1
 
@@ -755,7 +767,7 @@ def dnssec_rollover_create_v2(domain_name):
             'status': 'error',
             'msg': (
                 'The existing PowerDNS keys do not contain enough public data '
-                'to track this rollover safely: {}'.format(error)),
+                f'to track this rollover safely: {error}'),
         }), 502
 
     rollover = DnssecRollover(
@@ -793,7 +805,7 @@ def dnssec_rollover_create_v2(domain_name):
         rollover.active = False
         rollover.error = (
             'PowerDNS created a key without returning a complete public '
-            'identity: {}'.format(error))
+            f'identity: {error}')
         db.session.commit()
         return jsonify({
             'status': 'error',
@@ -904,7 +916,7 @@ def dnssec_rollover_cancel_v2(domain_name, rollover_id):
 
     rollover.state = 'cancelled'
     rollover.active = False
-    rollover.completed_at = datetime.datetime.utcnow()
+    rollover.completed_at = utc_now_naive()
     rollover.error = None
     db.session.commit()
 

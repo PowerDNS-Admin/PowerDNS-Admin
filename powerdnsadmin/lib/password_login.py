@@ -6,12 +6,13 @@ the login form. When the account has a TOTP secret, the one-time code is
 read from the ``X-OTP`` header because Basic authentication has no second
 field of its own.
 """
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from sqlalchemy.exc import OperationalError
 
-from .auth_throttle import THROTTLE_MESSAGE
+from powerdnsadmin.lib.utc import utc_now_naive
 
+from .auth_throttle import THROTTLE_MESSAGE
 
 # The browser challenge, API Basic authentication, and DynDNS share this
 # account-level budget. Five wrong codes lock the account. Each new lock,
@@ -131,7 +132,7 @@ def otp_failure_state(user):
     if user_id is None:
         return None
     db, _User = _otp_models()
-    now = datetime.utcnow()
+    now = utc_now_naive()
     _clear_expired_otp_lock(user_id, now)
     db.session.commit()
     row = _load_otp_row(user_id)
@@ -162,7 +163,7 @@ def _claim_otp_failure(user_id):
     ``False`` means another request wrote the row first and the caller retries.
     """
     db, User = _otp_models()
-    now = datetime.utcnow()
+    now = utc_now_naive()
     _clear_expired_otp_lock(user_id, now)
     row = _load_otp_row(user_id)
     if row is None:

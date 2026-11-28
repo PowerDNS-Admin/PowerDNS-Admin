@@ -1,11 +1,12 @@
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pyotp
 
 from powerdnsadmin.lib.password_login import register_otp_failure
+from powerdnsadmin.lib.utc import utc_now_naive
 from powerdnsadmin.models.base import db
 from powerdnsadmin.models.history import History
 from powerdnsadmin.models.setting import Setting
@@ -81,7 +82,7 @@ def test_api_self_service_cannot_replace_the_mfa_secret(
     admin_id = set_otp(app, test_admin_user, secret)
     try:
         response = client.put(
-            '/api/v1/pdnsadmin/users/{0}'.format(admin_id),
+            f'/api/v1/pdnsadmin/users/{admin_id}',
             headers={
                 **basic_auth_admin_headers,
                 'X-OTP': pyotp.TOTP(secret).now(),
@@ -98,7 +99,7 @@ def test_api_self_service_cannot_replace_the_mfa_secret(
 
     user_id = set_otp(app, test_user, secret)
     response = client.put(
-        '/api/v1/pdnsadmin/users/{0}'.format(user_id),
+        f'/api/v1/pdnsadmin/users/{user_id}',
         headers=basic_auth_admin_headers,
         json={'otp_secret': ''},
     )
@@ -151,7 +152,7 @@ def _lock_otp(app, username):
     with app.app_context():
         account = User.query.filter_by(username=username).one()
         account.otp_failed_attempts = 5
-        account.otp_locked_until = datetime(2099, 1, 1)
+        account.otp_locked_until = datetime(2099, 1, 1, tzinfo=UTC).replace(tzinfo=None)
         db.session.commit()
 
 
@@ -597,7 +598,7 @@ def test_rejected_otp_attempts_are_shared_across_password_logins(
 
         with app.app_context():
             account = User.query.filter_by(username=test_admin_user).one()
-            account.otp_locked_until = datetime(2000, 1, 1)
+            account.otp_locked_until = datetime(2000, 1, 1, tzinfo=UTC).replace(tzinfo=None)
             db.session.commit()
 
         unlocked = client.get(
@@ -640,7 +641,7 @@ def _otp_failure_rows(app, username, after_id):
         rows = History.query.filter(
             History.id > after_id,
             History.msg.like(
-                'User {0} authentication failed%'.format(username)),
+                f'User {username} authentication failed%'),
         ).order_by(History.id).all()
         return [(row.msg, json.loads(row.detail)) for row in rows]
 
@@ -663,10 +664,10 @@ def test_login_failures_record_the_counter_and_staggered_unlock(
         assert recorded[4][1]['locked_until']
         with app.app_context():
             account = User.query.filter_by(username=test_admin_user).one()
-            remaining = (account.otp_locked_until - datetime.utcnow()).total_seconds()
+            remaining = (account.otp_locked_until - utc_now_naive()).total_seconds()
             assert account.otp_lockouts == 1
             assert 4 * 60 < remaining < 6 * 60
-            account.otp_locked_until = datetime(2000, 1, 1)
+            account.otp_locked_until = datetime(2000, 1, 1, tzinfo=UTC).replace(tzinfo=None)
             db.session.commit()
             after_id = db.session.query(db.func.max(History.id)).scalar() or 0
 
@@ -677,7 +678,7 @@ def test_login_failures_record_the_counter_and_staggered_unlock(
         with app.app_context():
             account = User.query.filter_by(username=test_admin_user).one()
             until = account.otp_locked_until
-            remaining = (until - datetime.utcnow()).total_seconds()
+            remaining = (until - utc_now_naive()).total_seconds()
             assert account.otp_lockouts == 2
             assert 14 * 60 < remaining < 16 * 60
 
@@ -697,7 +698,7 @@ def test_login_failures_record_the_counter_and_staggered_unlock(
             assert account.otp_locked_until == until
             latest = History.query.filter(
                 History.msg.like(
-                    'User {0} authentication failed%'.format(test_admin_user)),
+                    f'User {test_admin_user} authentication failed%'),
             ).order_by(History.id.desc()).first()
             assert 'attempt 5 of 5, locked until' in latest.msg
             assert 'locked for' not in latest.msg
@@ -718,7 +719,7 @@ def test_maintenance_blocks_an_authenticated_api_user(
         db.session.commit()
     try:
         blocked = client.get(
-            '/api/v1/pdnsadmin/users/{0}'.format(test_user),
+            f'/api/v1/pdnsadmin/users/{test_user}',
             headers=basic_auth_user_headers,
         )
         assert blocked.status_code == 503
