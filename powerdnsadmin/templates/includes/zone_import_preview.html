@@ -1,0 +1,37 @@
+<div class="card card-outline card-primary shadow">
+    <div class="card-body">
+        <h2 class="h5">Import preview</h2>
+        <p>{{ import_preview.rrsets | length }} record sets to import. PowerDNS generates the SOA.</p>
+        {% if import_preview.rrsets %}
+            <div class="table-responsive">
+                <table class="table table-sm">
+                    <thead><tr><th>Name</th><th>Type</th><th>TTL</th><th>Data</th></tr></thead>
+                    <tbody>
+                    {% for rrset in import_preview.rrsets[:100] %}
+                        <tr>
+                            <td class="text-break">{{ rrset.name }}</td>
+                            <td>{{ rrset.type }}</td>
+                            <td>{{ rrset.ttl }}</td>
+                            <td class="text-break">{{ rrset.records | map(attribute='content') | join(', ') }}</td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% if import_preview.rrsets | length > 100 %}
+                <p>Showing the first 100 record sets.</p>
+            {% endif %}
+        {% endif %}
+        {% if import_preview.omitted %}
+            <h3 class="h6">Omitted record sets ({{ import_preview.omitted | length }})</h3>
+            <ul>
+                {% for record in import_preview.omitted[:100] %}
+                    <li class="text-break">{{ record.name }} · {{ record.type }} · {{ record.reason }}</li>
+                {% endfor %}
+            </ul>
+            {% if import_preview.omitted | length > 100 %}
+                <p>Showing the first 100 omitted record sets.</p>
+            {% endif %}
+        {% endif %}
+    </div>
+</div>

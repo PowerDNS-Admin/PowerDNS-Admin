@@ -5,11 +5,14 @@
 
 
 {% block content %}
+    {% set values = import_form | default({}) %}
+    {% set zone_type = values.get('radio_type', 'native') %}
+    {% set soa_edit = values.get('radio_type_soa_edit_api', 'DEFAULT') %}
     <section class="content">
         <div class="container-fluid">
             <div class="row">
                 <div class="col-12 col-sm-6 col-lg-4">
-                    <form role="form" method="post" action="{{ url_for('domain.add') }}" class="needs-validation" novalidate>
+                    <form role="form" method="post" action="{{ url_for('domain.add') }}" class="needs-validation" enctype="multipart/form-data" novalidate>
                         <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                         <div class="card card-outline card-primary shadow">
                             <div class="card-header">
@@ -20,7 +23,7 @@
                                 <div class="mb-3">
                                     <label for="domain_name">Zone Name</label>
                                     <input type="text" class="form-control" name="domain_name" id="domain_name"
-                                           placeholder="Enter a valid zone name (required)" required>
+                                           placeholder="Enter a valid zone name (required)" value="{{ values.get('domain_name', '') }}" required>
                                     <div class="invalid-feedback">Please enter a valid zone name.</div>
                                 </div>
                                 {% if domain_override_toggle == True %}
@@ -35,7 +38,7 @@
                                     <select name="accountid" id="selAccount" class="form-select">
                                         <option value="0">- No Account -</option>
                                         {% for account in accounts %}
-                                            <option value="{{ account.id }}">{{ account.name }}</option>
+                                            <option value="{{ account.id }}"{% if values.get('accountid') == account.id|string %} selected{% endif %}>{{ account.name }}</option>
                                         {% endfor %}
                                     </select>
                                 </div>
@@ -45,7 +48,7 @@
                                         <select name="catalog_name" id="selCatalog" class="form-select">
                                             <option value="">- No Catalog -</option>
                                             {% for catalog in catalog_zones %}
-                                                <option value="{{ catalog.name }}">{{ catalog.name }}</option>
+                                                <option value="{{ catalog.name }}"{% if values.get('catalog_name') == catalog.name %} selected{% endif %}>{{ catalog.name }}</option>
                                             {% endfor %}
                                         </select>
                                     </div>
@@ -53,23 +56,22 @@
                                 <fieldset class="mb-3">
                                     <legend class="col-form-label pt-0">Zone Type</legend>
                                     <div class="form-check">
-                                        <input class="form-check-input" type="radio" name="radio_type" id="radio_type_native" value="native"
-                                               checked>
+                                        <input class="form-check-input" type="radio" name="radio_type" id="radio_type_native" value="native"{% if zone_type == 'native' %} checked{% endif %}>
                                         <label class="form-check-label" for="radio_type_native">Native</label>
                                     </div>
                                     <div class="form-check">
                                         <input class="form-check-input" type="radio" name="radio_type" id="radio_type_primary"
-                                               value="primary">
+                                               value="primary"{% if zone_type == 'primary' %} checked{% endif %}>
                                         <label class="form-check-label" for="radio_type_primary">Primary</label>
                                     </div>
                                     <div class="form-check">
                                         <input class="form-check-input" type="radio" name="radio_type" id="radio_type_secondary"
-                                               value="slave">
+                                               value="slave"{% if zone_type == 'slave' %} checked{% endif %}>
                                         <label class="form-check-label" for="radio_type_secondary">Secondary</label>
                                     </div>
                                     <div class="form-check">
                                         <input class="form-check-input" type="radio" name="radio_type"
-                                               id="radio_type_producer" value="producer">
+                                               id="radio_type_producer" value="producer"{% if zone_type == 'producer' %} checked{% endif %}>
                                         <label class="form-check-label" for="radio_type_producer">Producer</label>
                                     </div>
                                 </fieldset>
@@ -77,37 +79,58 @@
                                     <label class="form-label" for="domain_master_address">Primary Server Addresses</label>
                                     <input type="text" class="form-control" name="domain_master_address"
                                            id="domain_master_address"
-                                           placeholder="Enter valid Primary Server IP addresses (separated by commas)">
+                                           value="{{ values.get('domain_master_address', '') }}" placeholder="Enter valid Primary Server IP addresses (separated by commas)">
                                 </div>
                                 <div class="mb-3">
-                                    <label for="domain_template">Zone Template</label>
+                                    <label for="domain_template">Zone Content</label>
                                     <select class="form-select" id="domain_template" name="domain_template">
-                                        <option value="0">No template</option>
+                                        <option value="0">Zone defaults</option>
                                         {% for template in templates %}
                                             <option value="{{ template.id }}">{{ template.name }}</option>
                                         {% endfor %}
+                                        <option value="import"{% if import_form is defined %} selected{% else %} disabled{% endif %}>Import BIND zone file</option>
                                     </select>
+                                </div>
+                                <div id="zone-import-fields"{% if import_form is not defined %} hidden{% endif %}>
+                                    <div class="mb-3">
+                                        <label class="form-label" for="zone-file">Zone file</label>
+                                        <input class="form-control" type="file" id="zone-file" name="zone_file" aria-describedby="zone-import-help">
+                                    </div>
+                                    <div class="mb-3">
+                                        <label class="form-label" for="zone-text">Or paste zone text</label>
+                                        <textarea class="form-control font-monospace" rows="8" id="zone-text" name="zone_text"
+                                                  aria-describedby="zone-import-help">{{ '\n' }}{{ import_text | default('') }}</textarea>
+                                        <div class="form-text" id="zone-import-help">UTF-8 BIND zone file, up to 128 KiB. Native and Primary zones only.</div>
+                                    </div>
+                                    <div class="form-check mb-3">
+                                        <input class="form-check-input" type="checkbox" id="import-apex-ns" name="import_apex_ns"
+                                               {% if values.get('import_apex_ns') %}checked{% endif %}>
+                                        <label class="form-check-label" for="import-apex-ns">Use apex NS records from the file</label>
+                                    </div>
+                                    {% if import_error %}
+                                        <div class="alert alert-danger" role="alert">{{ import_error }}</div>
+                                    {% endif %}
                                 </div>
                                 <fieldset class="mb-3">
                                     <legend class="col-form-label pt-0">SOA-EDIT-API</legend>
                                     <div class="form-check">
                                         <input class="form-check-input" type="radio" name="radio_type_soa_edit_api" id="radio_default"
-                                               value="DEFAULT" checked>
+                                               value="DEFAULT"{% if soa_edit == 'DEFAULT' %} checked{% endif %}>
                                         <label class="form-check-label" for="radio_default">DEFAULT</label>
                                     </div>
                                     <div class="form-check">
                                         <input class="form-check-input" type="radio" name="radio_type_soa_edit_api" id="radio_increase"
-                                               value="INCREASE">
+                                               value="INCREASE"{% if soa_edit == 'INCREASE' %} checked{% endif %}>
                                         <label class="form-check-label" for="radio_increase">INCREASE</label>
                                     </div>
                                     <div class="form-check">
                                         <input class="form-check-input" type="radio" name="radio_type_soa_edit_api" id="radio_epoch"
-                                               value="EPOCH">
+                                               value="EPOCH"{% if soa_edit == 'EPOCH' %} checked{% endif %}>
                                         <label class="form-check-label" for="radio_epoch">EPOCH</label>
                                     </div>
                                     <div class="form-check">
                                         <input class="form-check-input" type="radio" name="radio_type_soa_edit_api" id="radio_off"
-                                               value="OFF">
+                                               value="OFF"{% if soa_edit == 'OFF' %} checked{% endif %}>
                                         <label class="form-check-label" for="radio_off">OFF</label>
                                     </div>
                                 </fieldset>
@@ -118,9 +141,18 @@
                                         onclick="window.location.href='{{ url_for('dashboard.dashboard') }}'">
                                     <i class="fa-solid fa-window-close"></i>&nbsp;Cancel
                                 </button>
-                                <button type="submit" title="Create Zone" class="btn btn-primary float-end">
+                                <button type="submit" id="zone-create" title="Create Zone" class="btn btn-primary float-end"
+                                        {% if import_form is defined %}hidden disabled{% endif %}>
                                     <i class="fa-solid fa-save"></i>&nbsp;Create Zone
                                 </button>
+                                <button type="submit" id="zone-import-preview" name="import_action" value="preview"
+                                        formaction="{{ url_for('zone_import.import_zone') }}" class="btn btn-primary"
+                                        {% if import_form is not defined %}hidden disabled{% endif %}>Preview import</button>
+                                {% if import_token %}
+                                    <input type="hidden" name="import_token" value="{{ import_token }}">
+                                    <button type="submit" id="zone-import-create" name="import_action" value="create"
+                                            formaction="{{ url_for('zone_import.import_zone') }}" class="btn btn-success">Create Zone</button>
+                                {% endif %}
                             </div>
                             <!-- /.card-footer -->
                         </div>
@@ -129,6 +161,9 @@
                 </div>
                 <!-- /.col -->
                 <div class="col-12 col-sm-6 col-lg-8">
+                    {% if import_preview %}
+                        {% include 'includes/zone_import_preview.html' %}
+                    {% endif %}
                     <div class="card card-outline card-secondary shadow">
                         <div class="card-header">
                             <h3 class="card-title">Zone Editor Help</h3>
@@ -175,10 +210,8 @@
                                         </li>
                                     </ul>
                                 </dd>
-                                <dt>Zone Template</dt>
-                                <dd>Specifies the existing zone template which this zone should initially be replicated
-                                    from.
-                                </dd>
+                                <dt>Zone Content</dt>
+                                <dd>Start with the zone defaults, apply a template, or preview and import a BIND zone file.</dd>
                                 <dt>SOA-EDIT-API</dt>
                                 <dd>The SOA-EDIT-API setting defines how the SOA serial number will be updated after a
                                     change is
@@ -222,14 +255,17 @@
 
 {% block extrascripts %}
     <script>
-        $("input[name=radio_type]").change(function () {
-            var type = $(this).val();
-            if (type == "slave") {
-                $("#domain_master_address_div").show();
-            } else {
-                $("#domain_master_address_div").hide();
-            }
-        });
+        function updateZoneForm() {
+            const importing = $('#domain_template').val() === 'import';
+            $('#domain_master_address_div').toggle($('input[name=radio_type]:checked').val() === 'slave');
+            $('#zone-import-fields').prop('hidden', !importing).find('input, textarea').prop('disabled', !importing);
+            $('#zone-import-preview, #zone-import-create').prop({hidden: !importing, disabled: !importing});
+            $('#zone-create').prop({hidden: importing, disabled: importing});
+        }
+
+        $('#domain_template option[value="import"]').prop('disabled', false);
+        $('#domain_template, input[name=radio_type]').on('change', updateZoneForm);
+        updateZoneForm();
     </script>
 {% endblock %}
 
