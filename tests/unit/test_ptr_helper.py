@@ -1,4 +1,5 @@
 from ipaddress import ip_address
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -7,8 +8,10 @@ from lxml import html
 from powerdnsadmin.models.base import db
 from powerdnsadmin.models.domain import Domain
 from powerdnsadmin.models.record import Record
+from powerdnsadmin.models.setting import Setting
 from powerdnsadmin.models.user import User
-from powerdnsadmin.services.ptr import lookup_ptr
+from powerdnsadmin.routes.ptr import _can_write, _hostname
+from powerdnsadmin.services.ptr import PtrLookup, lookup_ptr
 
 PARENT = '2.0.192.in-addr.arpa'
 CLASSLESS = f'128/26.{PARENT}'
@@ -144,3 +147,24 @@ def test_create_ptr_rechecks_destination_and_never_replaces_existing_rrset(
             'name': f'130.{CLASSLESS}.', 'type': 'PTR', 'ttl': 300, 'changetype': 'REPLACE',
             'records': [{'content': 'edited.example.test.', 'disabled': False}, other_record],
         }]})
+
+
+def test_ptr_target_at_dns_name_length_limit():
+    hostname = '.'.join(('a' * 63, 'b' * 63, 'c' * 63, 'd' * 61))
+    assert _hostname(hostname) == hostname + '.'
+    assert _hostname(hostname + '.') == hostname + '.'
+    with pytest.raises(ValueError, match='valid target hostname'):
+        _hostname(hostname + 'd.')
+
+
+@pytest.mark.parametrize(('zone_name', 'zone_type'), [
+    (CLASSLESS, Setting.ZONE_TYPE_REVERSE),
+    (IPV6_ZONE, Setting.ZONE_TYPE_REVERSE),
+    ('ptr.example.test', Setting.ZONE_TYPE_FORWARD),
+])
+def test_ptr_write_uses_destination_zone_policy(zone_name, zone_type):
+    destination = SimpleNamespace(name=zone_name, type='Native')
+    result = PtrLookup('129.2.0.192.in-addr.arpa.', zone=destination)
+    with patch.object(Setting, 'get_supported_record_types', return_value=[]) as policy:
+        assert not _can_write(result)
+        policy.assert_called_once_with(zone_type)

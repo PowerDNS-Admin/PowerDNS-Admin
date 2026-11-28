@@ -33,7 +33,7 @@ _READ_ONLY_KINDS = {'slave', 'secondary', 'producer', 'consumer'}
 
 
 def _hostname(value):
-    if not value or len(value) > 253 or '\\' in value:
+    if not value or len(value.removesuffix('.')) > 253 or '\\' in value:
         raise ValueError('Enter a valid target hostname.')
     try:
         name = dns.name.from_text(value)
@@ -49,9 +49,14 @@ def _can_access(zone):
 
 
 def _can_write(result):
-    return (result.zone is not None and result.issue is None
-            and result.zone.type.lower() not in _READ_ONLY_KINDS
-            and 'PTR' in Setting().get_supported_record_types(Setting.ZONE_TYPE_REVERSE))
+    zone = result.zone
+    if zone is None or result.issue is not None or zone.type.lower() in _READ_ONLY_KINDS:
+        return False
+
+    name = zone.name.lower().rstrip('.')
+    is_reverse = name in {'in-addr.arpa', 'ip6.arpa'} or name.endswith(('.in-addr.arpa', '.ip6.arpa'))
+    zone_type = Setting.ZONE_TYPE_REVERSE if is_reverse else Setting.ZONE_TYPE_FORWARD
+    return 'PTR' in Setting().get_supported_record_types(zone_type)
 
 
 def _revision(rrset):
