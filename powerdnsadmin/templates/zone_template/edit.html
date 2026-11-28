@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% set active_page = "admin_domain_template" %}
-{% set page_title = 'Edit Zone Template' %}
+{% set page_title = 'Edit Zone Template - ' ~ template %}
 {% set breadcrumb_items = [{'label': 'Zone Templates', 'url': url_for('admin.templates')}] %}
-{% block title %}<title>Edit Zone Template - {{ SITE_NAME }}</title>{% endblock %}
+{% block title %}<title>{{ page_title }} - {{ SITE_NAME }}</title>{% endblock %}
 
 
 {% block content %}
@@ -25,6 +25,11 @@
                             </div>
                         </div>
                         <div class="card-body table-responsive">
+                            <p class="text-body-secondary">
+                                Use <code>${zone}</code> in a record name or value to insert the
+                                new zone name without a trailing dot. For example,
+                                <code>10 mail.${zone}.</code> becomes <code>10 mail.example.org.</code>.
+                            </p>
                             <table id="tbl_records"
                                    class="table table-bordered table-striped table-hover table-sm records zone-template-records">
                                 <thead>

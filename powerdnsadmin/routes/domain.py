@@ -29,6 +29,7 @@ from ..decorators import (
 )
 from ..lib.history import normalize_history_detail
 from ..lib.utils import pretty_domain_name, pretty_json, to_idna
+from ..lib.zone_template import expand_record_data, expand_record_name
 from ..models.account import Account
 from ..models.account_user import AccountUser
 from ..models.base import db
@@ -421,8 +422,9 @@ def add():
                     record_data = []
                     for template_record in template_records:
                         record_row = {
-                            'record_data': template_record.data,
-                            'record_name': template_record.name,
+                            'record_data': expand_record_data(
+                                template_record.data, template_record.type, domain_name),
+                            'record_name': expand_record_name(template_record.name, domain_name),
                             'record_status': 'Active' if template_record.status else 'Disabled',
                             'record_ttl': template_record.ttl,
                             'record_type': template_record.type,
