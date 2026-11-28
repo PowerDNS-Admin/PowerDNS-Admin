@@ -5,8 +5,10 @@ import dns.exception
 import pytest
 from lxml import html
 
+from powerdnsadmin.models.base import db
 from powerdnsadmin.models.domain import Domain
 from powerdnsadmin.models.domain_user import DomainUser
+from powerdnsadmin.models.setting import Setting
 from powerdnsadmin.models.user import User
 from powerdnsadmin.services.zone_import import parse_zone_file
 
@@ -54,6 +56,8 @@ def test_zone_import_preview_then_create(initial_data, app, client, test_admin_u
     with app.app_context():
         admin = User.query.filter_by(username=test_admin_user).one()
         admin_id, version = admin.id, admin.session_version
+        db.session.add(Setting('deny_domain_override', True))
+        db.session.commit()
     with client.session_transaction() as session:
         session['_user_id'] = str(admin_id)
         session['_fresh'] = True
@@ -63,9 +67,16 @@ def test_zone_import_preview_then_create(initial_data, app, client, test_admin_u
     form = html.fromstring(page.data).xpath('//form[.//input[@name="domain_name"]]')[0]
     data = dict(form.form_values())
     data.update(domain_name=ZONE, domain_template='import', import_action='preview')
-    with patch('powerdnsadmin.routes.zone_import.fetch_json') as create:
+    with (
+        patch('powerdnsadmin.routes.zone_import.fetch_json') as create,
+        patch.object(Domain, 'is_overriding', return_value='example'),
+    ):
+        blocked = client.post('/zone-file-import/', data={**data, 'zone_text': ZONE_TEXT})
+        assert blocked.status_code == 400
+        assert b'already exists as a record in a parent zone' in blocked.data
+
         preview = client.post('/zone-file-import/', data={
-            **data, 'zone_file': (BytesIO(ZONE_TEXT.replace('\n', '\r\n').encode()), 'zone.db'),
+            **data, 'domain_override': 'on', 'zone_file': (BytesIO(ZONE_TEXT.replace('\n', '\r\n').encode()), 'zone.db'),
         })
         assert preview.status_code == 200
         assert b'Import preview' in preview.data
@@ -74,6 +85,7 @@ def test_zone_import_preview_then_create(initial_data, app, client, test_admin_u
 
         form = html.fromstring(preview.data).xpath('//form[.//input[@name="import_token"]]')[0]
         confirmed = dict(form.form_values())
+        assert confirmed['domain_override'] == 'on'
         confirmed['import_action'] = 'create'
         changed = client.post('/zone-file-import/', data={
             **confirmed, 'zone_text': confirmed['zone_text'].replace('192.0.2.80', '192.0.2.90'),
@@ -101,3 +113,8 @@ def test_zone_import_preview_then_create(initial_data, app, client, test_admin_u
     with app.app_context():
         zone = Domain.query.filter_by(name=ZONE).one()
         assert DomainUser.query.filter_by(domain_id=zone.id, user_id=admin_id).one()
+
+
+    history = client.get('/admin/history_table', query_string={'domain_name_filter': ZONE})
+    assert history.status_code == 200
+    assert f'Import BIND zone {ZONE}'.encode() in history.data

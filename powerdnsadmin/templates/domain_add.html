@@ -29,7 +29,7 @@
                                 {% if domain_override_toggle == True %}
                                     <div class="form-check mb-3">
                                         <input type="checkbox" id="domain_override" name="domain_override"
-                                               class="form-check-input">
+                                               class="form-check-input"{% if values.get('domain_override') %} checked{% endif %}>
                                         <label class="form-check-label" for="domain_override">Zone Override Record</label>
                                     </div>
                                 {% endif %}

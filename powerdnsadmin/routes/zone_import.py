@@ -140,7 +140,7 @@ def import_zone():
                 zone = Domain.query.filter_by(name=payload['name'].rstrip('.')).one()
                 db.session.add(DomainUser(zone.id, current_user.id))
                 History(
-                    msg=f'Import BIND zone file for {zone.name}',
+                    msg=f'Import BIND zone {zone.name}',
                     detail=json.dumps({'domain': zone.name, 'add_rrsets': [{**rrset, 'changetype': 'REPLACE'} for rrset in parsed.rrsets], 'del_rrsets': []}),
                     created_by=current_user.username,
                     domain_id=zone.id,
