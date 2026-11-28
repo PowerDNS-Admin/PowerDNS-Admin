@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Security
+
+-   Operators can no longer use the browser API-key editor to create or
+    promote Administrator keys, and they cannot modify or delete existing
+    Administrator keys through the browser UI or management API. API-key role
+    names must exactly match their stored spelling so database collation cannot
+    bypass those checks. (POW-1105)
+
 ### Features
 
 -   Remove Zone on the classic and v2 dashboards opens a confirmation dialog

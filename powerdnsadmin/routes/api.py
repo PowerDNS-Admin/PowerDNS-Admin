@@ -34,6 +34,8 @@ from ..lib.schema import (
     UserDetailedSchema,
 )
 from ..lib.user_authorization import user_update_authorization_error
+from ..lib.apikey_authorization import (
+    is_exact_role_name, apikey_administration_error)
 from .auth_session import record_user_event
 from ..models import (
     User, Domain, DomainUser, Account, AccountUser, History, Setting, ApiKey,
@@ -406,10 +408,13 @@ def api_generate_apikey():
     else:
         abort(400)
 
-    if (current_user.role.name == 'Operator' and
-            role_name == 'Administrator'):
-        raise NotEnoughPrivileges(
-            message='Operator cannot create an Administrator API key')
+    if not is_exact_role_name(role_name):
+        abort(400)
+
+    authorization_error = apikey_administration_error(
+        current_user, requested_role_name=role_name, create=True)
+    if authorization_error:
+        raise NotEnoughPrivileges(message=authorization_error)
 
     if role_name == 'User' and len(domains) == 0 and len(accounts) == 0:
         current_app.logger.error("Apikey with User role must have zones or accounts")
@@ -542,6 +547,11 @@ def api_delete_apikey(apikey_id):
 
     current_app.logger.debug(current_user.role.name)
 
+    authorization_error = apikey_administration_error(
+        current_user, apikey=apikey)
+    if authorization_error:
+        raise NotEnoughPrivileges(message=authorization_error)
+
     if current_user.role.name not in ['Administrator', 'Operator']:
         apikeys = get_user_apikeys()
         user_domains_obj_list = current_user.get_domain().all()
@@ -595,15 +605,18 @@ def api_update_apikey(apikey_id):
         else:
             abort(400)
 
+        if not is_exact_role_name(role_name):
+            abort(400)
+
         target_role = role_name
     else:
         role_name = None
         target_role = apikey.role.name
 
-    if (current_user.role.name == 'Operator' and
-            target_role == 'Administrator'):
-        raise NotEnoughPrivileges(
-            message='Operator cannot grant the Administrator API key role')
+    authorization_error = apikey_administration_error(
+        current_user, apikey=apikey, requested_role_name=role_name)
+    if authorization_error:
+        raise NotEnoughPrivileges(message=authorization_error)
 
     if 'domains' not in data:
         domains = None
