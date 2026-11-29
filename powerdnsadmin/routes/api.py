@@ -33,7 +33,10 @@ from ..lib.schema import (
     ApiKeySchema, DomainSchema, ApiPlainKeySchema, UserSchema, AccountSchema,
     UserDetailedSchema,
 )
+from ..lib.totp import secret_meets_enrollment_policy
 from ..lib.user_authorization import user_update_authorization_error
+from ..lib.apikey_authorization import (
+    is_exact_role_name, apikey_administration_error)
 from .auth_session import record_user_event
 from ..models import (
     User, Domain, DomainUser, Account, AccountUser, History, Setting, ApiKey,
@@ -406,10 +409,13 @@ def api_generate_apikey():
     else:
         abort(400)
 
-    if (current_user.role.name == 'Operator' and
-            role_name == 'Administrator'):
-        raise NotEnoughPrivileges(
-            message='Operator cannot create an Administrator API key')
+    if not is_exact_role_name(role_name):
+        abort(400)
+
+    authorization_error = apikey_administration_error(
+        current_user, requested_role_name=role_name, create=True)
+    if authorization_error:
+        raise NotEnoughPrivileges(message=authorization_error)
 
     if role_name == 'User' and len(domains) == 0 and len(accounts) == 0:
         current_app.logger.error("Apikey with User role must have zones or accounts")
@@ -542,6 +548,11 @@ def api_delete_apikey(apikey_id):
 
     current_app.logger.debug(current_user.role.name)
 
+    authorization_error = apikey_administration_error(
+        current_user, apikey=apikey)
+    if authorization_error:
+        raise NotEnoughPrivileges(message=authorization_error)
+
     if current_user.role.name not in ['Administrator', 'Operator']:
         apikeys = get_user_apikeys()
         user_domains_obj_list = current_user.get_domain().all()
@@ -595,15 +606,18 @@ def api_update_apikey(apikey_id):
         else:
             abort(400)
 
+        if not is_exact_role_name(role_name):
+            abort(400)
+
         target_role = role_name
     else:
         role_name = None
         target_role = apikey.role.name
 
-    if (current_user.role.name == 'Operator' and
-            target_role == 'Administrator'):
-        raise NotEnoughPrivileges(
-            message='Operator cannot grant the Administrator API key role')
+    authorization_error = apikey_administration_error(
+        current_user, apikey=apikey, requested_role_name=role_name)
+    if authorization_error:
+        raise NotEnoughPrivileges(message=authorization_error)
 
     if 'domains' not in data:
         domains = None
@@ -774,6 +788,10 @@ def api_create_user():
             or current_user.role.name != 'Administrator'):
         raise NotEnoughPrivileges(
             message='Only an Administrator can set a two-factor secret')
+    if otp_secret and not secret_meets_enrollment_policy(otp_secret):
+        current_app.logger.debug(
+            'Rejecting a two-factor secret below the enrollment policy')
+        abort(400)
     if not plain_text_password and not password:
         plain_text_password = ''.join(
             secrets.choice(string.ascii_letters + string.digits)
@@ -874,6 +892,13 @@ def api_update_user(user_id):
     if authorization_error:
         raise NotEnoughPrivileges(message=authorization_error)
 
+    password_change_requested = (
+        password is not None or plain_text_password is not None)
+    if (password_change_requested and user.id == current_user.id
+            and getattr(g, 'basic_auth_method', None) != 'LOCAL'):
+        raise NotEnoughPrivileges(
+            message='Externally authenticated users cannot set a local password')
+
     if username:
         if username != user.username:
             current_app.logger.error(
@@ -884,7 +909,10 @@ def api_update_user(user_id):
         user.password = password
         if not plain_text_password:
             user.rotate_session_version()
-    user.plain_text_password = plain_text_password or ''
+    if plain_text_password is not None:
+        user.plain_text_password = plain_text_password or None
+    elif hasattr(user, 'plain_text_password'):
+        user.plain_text_password = None
     if firstname is not None:
         user.firstname = firstname
     if lastname is not None:
@@ -900,7 +928,12 @@ def api_update_user(user_id):
             raise NotEnoughPrivileges(
                 message='Two-factor authentication can only be changed '
                         'after presenting the current code on the profile page')
+        if otp_secret and not secret_meets_enrollment_policy(otp_secret):
+            current_app.logger.debug(
+                'Rejecting a two-factor secret below the enrollment policy')
+            abort(400)
         user.otp_secret = otp_secret
+        user.otp_pending_secret = None
         user.otp_last_used = None
     if confirmed is not None:
         user.confirmed = confirmed

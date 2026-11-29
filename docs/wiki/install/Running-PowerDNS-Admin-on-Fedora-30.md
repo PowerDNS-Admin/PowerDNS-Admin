@@ -28,11 +28,9 @@ pip3.7 install -U pip
 ```bash
 pip install -U virtualenv
 ```
-**Install Yarn for building NodeJS asset files:**
-```bash
-dnf install npm
-npm install yarn -g
-```
+**Install Node.js and enable Yarn for building frontend asset files:**
+
+This legacy guide predates the current frontend toolchain. Install Node.js 20 or newer and enable Corepack as described in the [general installation guide](General.md#frontend-asset-toolchain). Do not install Yarn Classic with `npm install -g yarn`.
 
 ## Clone the PowerDNS-Admin repository to the installation path:
 ```bash
@@ -68,7 +66,8 @@ export FLASK_CONF=../configs/production.py
 
 **Also, we should generate asset files:**
 ```
-(flask) [khanh@localhost powerdns-admin] yarn install --pure-lockfile
+(flask) [khanh@localhost powerdns-admin] yarn install --immutable --inline-builds
+(flask) [khanh@localhost powerdns-admin] ln -s ../../node_modules powerdnsadmin/static/node_modules
 (flask) [khanh@localhost powerdns-admin] flask assets build
 ```
 

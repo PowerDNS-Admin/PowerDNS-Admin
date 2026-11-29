@@ -57,7 +57,12 @@ API-key role grants follow these rules:
 
 - Administrators may create or grant Administrator, Operator, and User keys.
 - Operators may create or grant Operator and User keys, but never Administrator keys.
+- Only Administrators may modify or delete an existing Administrator key.
 - Ordinary Users may create only User keys for zones they can access and cannot assign accounts.
+
+Role names must match the stored role spelling exactly. Close spellings that
+only match through database collation, such as a different letter case, are
+rejected rather than resolved to a privileged role.
 
 API-key list and detail responses contain metadata only. They never contain
 the plaintext key or its stored verifier. The plaintext `plain_key` field is

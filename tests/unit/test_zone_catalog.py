@@ -141,13 +141,15 @@ def test_catalog_members_are_visible_outside_unsaved_changes_banner(
             member.catalog = zone.name
             db.session.add(member)
         db.session.commit()
-        admin_id = User.query.filter_by(
-            username=app.config['TEST_ADMIN_USER']).one().id
+        admin = User.query.filter_by(
+            username=app.config['TEST_ADMIN_USER']).one()
+        admin_id = admin.id
+        session_version = admin.session_version or 0
 
     with client.session_transaction() as session:
         session['_user_id'] = str(admin_id)
         session['_fresh'] = True
-        session['session_version'] = 0
+        session['session_version'] = session_version
 
     with patch('powerdnsadmin.routes.domain.Record.get_rrsets', return_value=[{
         'name': zone_name + '.', 'type': 'SOA', 'ttl': 3600,

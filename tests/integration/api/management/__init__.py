@@ -40,7 +40,7 @@ class IntegrationApiManagement(object):
         if status_code == 200:
             data = res.get_json(force=True)
             assert isinstance(data, dict)
-            assert len(data) == 7
+            assert len(data) == 8
             assert data.get('id', None)
             return data
         return None
@@ -54,5 +54,5 @@ class IntegrationApiManagement(object):
             elif key == 'role':
                 assert data[key]['name'] == cmpdata['role_name']
             else:
-                assert key in ("id","accounts",)
+                assert key in ("id","accounts","otp_secret_is_legacy",)
         return data

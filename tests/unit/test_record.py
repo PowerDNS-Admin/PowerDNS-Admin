@@ -1,3 +1,4 @@
+import logging
 from copy import deepcopy
 from unittest.mock import MagicMock, call, patch
 
@@ -432,7 +433,7 @@ def test_auto_ptr_adds_and_deletes_reverse_records(record_model):
         'new.example.org.')
 
 
-def test_auto_ptr_reports_no_changes_and_errors(record_model):
+def test_auto_ptr_reports_no_changes_and_errors(record_model, caplog):
     record, settings, _ = record_model
     settings['auto_ptr'] = True
     assert record.auto_ptr('example.org', {'rrsets': []}, {'rrsets': []}) == {
@@ -443,8 +444,15 @@ def test_auto_ptr_reports_no_changes_and_errors(record_model):
         'name': 'bad.example.org.', 'type': 'A', 'ttl': 300,
         'records': [{'content': 'not-an-address', 'disabled': False}],
     }]}
-    result = record.auto_ptr('example.org', bad, {'rrsets': []})
+    domain = MagicMock()
+    with patch('powerdnsadmin.models.record.Domain', return_value=domain), \
+            caplog.at_level(logging.ERROR):
+        result = record.auto_ptr('example.org', bad, {'rrsets': []})
+
     assert result['status'] == 'error'
+    assert 'Text input is malformed' in caplog.text
+    assert "Table 'powerdns_admin.setting' doesn't exist" not in caplog.text
+    domain.create_reverse_domain.assert_not_called()
 
 
 @pytest.mark.parametrize('domain_setting, expected_status', [
