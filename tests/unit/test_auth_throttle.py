@@ -1,19 +1,22 @@
 import logging
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from threading import Barrier, Lock
 
 import pytest
 
 from powerdnsadmin.lib.auth_throttle import (
-    acquire_inflight, assert_throttle_store, record_password_failure,
-    release_inflight)
+    acquire_inflight,
+    assert_throttle_store,
+    record_password_failure,
+    release_inflight,
+)
+from powerdnsadmin.lib.utc import utc_now_naive
 from powerdnsadmin.models.api_key import ApiKey
 from powerdnsadmin.models.auth_attempt import AuthAttempt
 from powerdnsadmin.models.base import db
 from powerdnsadmin.models.user import User
-
 
 _LIMITS = {
     'AUTH_SOURCE_LIMIT': 3,
@@ -70,8 +73,8 @@ def _lease_token(lease):
 
 
 def _basic(username, password):
-    token = b64encode('{0}:{1}'.format(username, password).encode('utf-8'))
-    return {'Authorization': 'Basic {0}'.format(token.decode('utf-8'))}
+    token = b64encode(f'{username}:{password}'.encode())
+    return {'Authorization': 'Basic {}'.format(token.decode('utf-8'))}
 
 
 def test_rotating_usernames_share_one_source_budget(
@@ -110,7 +113,7 @@ def test_rotating_addresses_share_one_account_budget(
     username = app.config['TEST_USER']
     for last in (1, 2):
         response = _login(
-            client, username, 'wrong-password', '198.51.100.{0}'.format(last))
+            client, username, 'wrong-password', f'198.51.100.{last}')
         assert response.status_code == 200
     assert _login(
         client, username, 'wrong-password', '198.51.100.3').status_code == 429
@@ -289,7 +292,7 @@ def test_inflight_leases_expire_on_their_own(app, tight_limits):
         held_until = held.locked_until
         stale = AuthAttempt.query.filter_by(
             scope='inflight', seen_values=first_token).one()
-        stale.locked_until = datetime.utcnow() - timedelta(seconds=5)
+        stale.locked_until = utc_now_naive() - timedelta(seconds=5)
         db.session.commit()
 
         third = acquire_inflight()
@@ -316,15 +319,10 @@ def test_ldap_deadline_follows_the_lease_expiry(app, tight_limits, monkeypatch):
 
     from powerdnsadmin.lib import auth_throttle
 
-    start = datetime(2026, 1, 1, 0, 0, 0)
+    start = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC).replace(tzinfo=None)
     clock = {'mono': 5000.0, 'wall': start}
 
-    class FrozenDateTime(datetime):
-        @classmethod
-        def utcnow(cls):
-            return clock['wall']
-
-    monkeypatch.setattr(auth_throttle, 'datetime', FrozenDateTime)
+    monkeypatch.setattr(auth_throttle, 'utc_now_naive', lambda: clock['wall'])
     monkeypatch.setattr(time_module, 'monotonic', lambda: clock['mono'])
     monkeypatch.setitem(app.config, 'AUTH_MAX_IN_FLIGHT', 1)
     delayed = {'done': False}
@@ -340,18 +338,17 @@ def test_ldap_deadline_follows_the_lease_expiry(app, tight_limits, monkeypatch):
     monkeypatch.setattr(auth_throttle, '_claim_slot', slow_claim)
     other = None
     try:
-        with app.app_context():
-            with auth_throttle.PasswordAttempt(
-                    'alice', 'secret', False, '198.51.100.210') as attempt:
-                assert attempt.lease
-                left = auth_throttle.remaining_authentication_seconds()
-                assert 9 <= left <= 10
-                clock['mono'] += 10
-                clock['wall'] = clock['wall'] + timedelta(seconds=10)
-                assert auth_throttle.remaining_authentication_seconds() <= 0
-                other = acquire_inflight()
-                assert other
-                assert _lease_token(other) != attempt.lease
+        with app.app_context(), auth_throttle.PasswordAttempt(
+                'alice', 'secret', False, '198.51.100.210') as attempt:
+            assert attempt.lease
+            left = auth_throttle.remaining_authentication_seconds()
+            assert 9 <= left <= 10
+            clock['mono'] += 10
+            clock['wall'] = clock['wall'] + timedelta(seconds=10)
+            assert auth_throttle.remaining_authentication_seconds() <= 0
+            other = acquire_inflight()
+            assert other
+            assert _lease_token(other) != attempt.lease
     finally:
         if other:
             with app.app_context():
@@ -384,7 +381,7 @@ def test_one_slot_admits_only_one_worker(app, tight_limits):
             assert len(set(held)) == 1
             live = AuthAttempt.query.filter(
                 AuthAttempt.scope == 'inflight',
-                AuthAttempt.locked_until > datetime.utcnow(),
+                AuthAttempt.locked_until > utc_now_naive(),
             ).count()
             assert live == 1
         finally:
@@ -417,7 +414,7 @@ def test_workers_cannot_exceed_the_inflight_limit(app, tight_limits):
             assert len(held) == 3
             live = AuthAttempt.query.filter(
                 AuthAttempt.scope == 'inflight',
-                AuthAttempt.locked_until > datetime.utcnow(),
+                AuthAttempt.locked_until > utc_now_naive(),
             ).count()
             assert live == 3
         finally:
@@ -475,9 +472,8 @@ def test_missing_throttle_table_fails_readiness(app, client, monkeypatch):
     response = client.get('/healthcheck')
     assert response.status_code == 503
     assert b'authentication throttling unavailable' in response.data
-    with app.app_context():
-        with pytest.raises(RuntimeError):
-            assert_throttle_store()
+    with app.app_context(), pytest.raises(RuntimeError):
+        assert_throttle_store()
 
 
 def test_production_refuses_password_checks_without_the_throttle_table(

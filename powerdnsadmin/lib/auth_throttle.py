@@ -11,11 +11,13 @@ import ipaddress
 import json
 import time
 import uuid
-from datetime import datetime, timedelta
+from contextlib import suppress
+from datetime import timedelta
 
 from flask import current_app, has_request_context, request
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 
+from powerdnsadmin.lib.utc import utc_now_naive
 
 THROTTLE_MESSAGE = 'Too many authentication attempts. Try again later.'
 
@@ -105,9 +107,8 @@ class PasswordAttempt:
         if expires is None:
             remaining = float(inflight_lease_seconds())
         else:
-            remaining = (expires - datetime.utcnow()).total_seconds()
-            if remaining < 0:
-                remaining = 0
+            remaining = (expires - utc_now_naive()).total_seconds()
+            remaining = max(remaining, 0)
         self._deadline_token = _auth_deadline.set(
             time.monotonic() + remaining)
 
@@ -631,7 +632,7 @@ def _keys(source, username):
 
 
 def _pair_subject(source, username):
-    return '{0}|{1}'.format(source, username)[:160]
+    return f'{source}|{username}'[:160]
 
 
 def _cooldown(level):
@@ -750,11 +751,9 @@ def _run(operation):
     try:
         return operation()
     except (OperationalError, ProgrammingError, RuntimeError) as exc:
-        try:
+        with suppress(Exception):
             from ..models.base import db
             db.session.rollback()
-        except Exception:
-            pass
         if _missing_table(exc) or _store_unready(exc):
             if not _logged_missing_table and not current_app.config.get('TESTING'):
                 _logged_missing_table = True
@@ -859,7 +858,7 @@ def _bounded_text(value, limit):
 
 
 def _now():
-    return datetime.utcnow().replace(microsecond=0)
+    return utc_now_naive().replace(microsecond=0)
 
 
 def _seconds_until(locked_until, now):

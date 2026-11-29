@@ -3,7 +3,8 @@
 One row per source address, account name, or source-and-account pair.
 The values are failure counts and lock times, never passwords.
 """
-from datetime import datetime
+
+from powerdnsadmin.lib.utc import utc_now_naive
 
 from .base import db
 
@@ -26,4 +27,4 @@ class AuthAttempt(db.Model):
     locked_until = db.Column(db.DateTime, nullable=True)
     seen_values = db.Column(db.Text(), nullable=True)
     updated_at = db.Column(db.DateTime, nullable=True, index=True,
-                           default=datetime.utcnow)
+                           default=utc_now_naive)
