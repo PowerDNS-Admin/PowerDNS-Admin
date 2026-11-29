@@ -1,4 +1,5 @@
-from datetime import datetime
+
+from powerdnsadmin.lib.utc import utc_now_naive
 
 from .base import db
 
@@ -15,7 +16,7 @@ class SystemHistory(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     created_on = db.Column(
-        db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+        db.DateTime, nullable=False, default=utc_now_naive, index=True)
     setting_name = db.Column(db.String(64), nullable=False, index=True)
     old_value = db.Column(db.Text(), nullable=True)
     new_value = db.Column(db.Text(), nullable=True)
@@ -24,4 +25,4 @@ class SystemHistory(db.Model):
     remote_addr = db.Column(db.String(255), nullable=True)
 
     def __repr__(self):
-        return '<SystemHistory {0}>'.format(self.setting_name)
+        return f'<SystemHistory {self.setting_name}>'

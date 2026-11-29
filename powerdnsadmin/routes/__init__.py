@@ -15,6 +15,7 @@ from .domain import domain_bp
 from .dyndns import dyndns_bp
 from .index import index_bp
 from .oauth import oauth_bp
+from .ptr import ptr_bp
 from .saml import saml_bp
 from .swagger import swagger_bp
 from .user import user_bp
@@ -66,6 +67,7 @@ def init_app(app):
     app.register_blueprint(dashboard_bp)
     app.register_blueprint(domain_bp)
     app.register_blueprint(zone_import_bp)
+    app.register_blueprint(ptr_bp)
     app.register_blueprint(admin_bp)
     app.register_blueprint(api_bp)
     app.register_blueprint(apilist_bp)
