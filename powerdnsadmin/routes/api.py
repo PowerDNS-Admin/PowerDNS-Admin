@@ -60,6 +60,7 @@ from ..lib.schema import (
 )
 from ..lib.totp import secret_meets_enrollment_policy
 from ..lib.user_authorization import user_update_authorization_error
+from ..lib.zone_export import export_allowed, export_zone, zone_download
 from ..models import (
     Account,
     AccountUser,
@@ -1289,6 +1290,12 @@ def api_zone_cryptokey(server_id, zone_id, cryptokey_id):
 @apikey_can_access_domain
 @csrf.exempt
 def api_zone_subpath_forward(server_id, zone_id, subpath):
+    if subpath.strip('/') == 'export':
+        if request.method != 'GET':
+            abort(405)
+        if not export_allowed(g.apikey.role.name):
+            raise NotEnoughPrivileges()
+        return zone_download(zone_id, export_zone(zone_id, server_id))
     resp = helper.forward_request()
     return resp.content, resp.status_code, resp.headers.items()
 
@@ -1457,3 +1464,13 @@ def health():
         return make_response("Down", 503)
 
     return make_response("Up", 200)
+
+
+@api_bp.route('/servers/<string:server_id>/zones/<string:zone_id>/export',
+              methods=['GET'])
+@apikey_auth
+@apikey_can_access_domain
+def api_zone_export(server_id, zone_id):
+    if not export_allowed(g.apikey.role.name):
+        raise NotEnoughPrivileges()
+    return zone_download(zone_id, export_zone(zone_id, server_id))

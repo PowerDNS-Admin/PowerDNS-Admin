@@ -29,6 +29,7 @@ from ..decorators import (
 )
 from ..lib.history import normalize_history_detail
 from ..lib.utils import pretty_domain_name, pretty_json, to_idna
+from ..lib.zone_export import export_allowed, export_zone, zone_download
 from ..models.account import Account
 from ..models.account_user import AccountUser
 from ..models.base import db
@@ -934,3 +935,21 @@ def admin_setdomainsetting(domain_name):
                     'msg':
                     'There is something wrong, please contact Administrator.'
                 }), 400)
+
+
+@domain_bp.route('/<path:domain_name>/export', methods=['GET'])
+@login_required
+@can_access_domain
+def export(domain_name):
+    if not export_allowed(current_user.role.name):
+        abort(403)
+    zone = Domain.query.filter(Domain.name == domain_name).first()
+    if zone is None:
+        abort(404)
+    content = export_zone(zone.name)
+    if request.args.get('download') == '1':
+        return zone_download(zone.name, content)
+    response = make_response(render_template(
+        'domain_export.html', domain=zone, zone_content=content))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
