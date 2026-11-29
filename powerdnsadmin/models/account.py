@@ -1,13 +1,13 @@
-import traceback
-from flask import current_app
 from urllib.parse import urljoin
+
+from flask import current_app
 
 from ..lib import utils
 from ..lib.errors import InvalidAccountNameException
+from .account_user import AccountUser
 from .base import db
 from .setting import Setting
 from .user import User
-from .account_user import AccountUser
 
 
 class Account(db.Model):
@@ -50,8 +50,7 @@ class Account(db.Model):
         sanitized_name = ''.join(c for c in name.lower() if c in allowed_characters)
 
         if len(sanitized_name) > Account.name.type.length:
-            current_app.logger.error("Account name {0} too long. Truncated to: {1}".format(
-                                     sanitized_name, sanitized_name[:Account.name.type.length]))
+            current_app.logger.error(f"Account name {sanitized_name} too long. Truncated to: {sanitized_name[:Account.name.type.length]}")
 
         if not sanitized_name:
             raise InvalidAccountNameException("Empty string is not a valid account name")
@@ -59,7 +58,7 @@ class Account(db.Model):
         return sanitized_name[:Account.name.type.length]
 
     def __repr__(self):
-        return '<Account {0}r>'.format(self.name)
+        return f'<Account {self.name}r>'
 
     def get_name_by_id(self, account_id):
         """
@@ -133,10 +132,10 @@ class Account(db.Model):
                 db.session.commit()
             return True
         except Exception as e:
+            current_app.logger.debug("Account operation exception details", exc_info=True)
             db.session.rollback()
             current_app.logger.error(
-                'Cannot delete account {0} from DB. DETAIL: {1}'.format(
-                    self.name, e))
+                f'Cannot delete account {self.name} from DB. DETAIL: {e}')
             return False
 
     def get_user(self):
@@ -174,10 +173,10 @@ class Account(db.Model):
                     AccountUser.account_id == account_id).delete()
                 db.session.commit()
         except Exception as e:
+            current_app.logger.debug("Account operation exception details", exc_info=True)
             db.session.rollback()
             current_app.logger.error(
-                'Cannot revoke user privileges on account {0}. DETAIL: {1}'.
-                format(self.name, e))
+                f'Cannot revoke user privileges on account {self.name}. DETAIL: {e}')
 
         try:
             for uid in added_ids:
@@ -185,10 +184,10 @@ class Account(db.Model):
                 db.session.add(au)
                 db.session.commit()
         except Exception as e:
+            current_app.logger.debug("Account operation exception details", exc_info=True)
             db.session.rollback()
             current_app.logger.error(
-                'Cannot grant user privileges to account {0}. DETAIL: {1}'.
-                format(self.name, e))
+                f'Cannot grant user privileges to account {self.name}. DETAIL: {e}')
 
     def revoke_privileges_by_id(self, user_id):
         """
@@ -211,10 +210,10 @@ class Account(db.Model):
             db.session.commit()
             return True
         except Exception as e:
+            current_app.logger.debug("Account operation exception details", exc_info=True)
             db.session.rollback()
             current_app.logger.error(
-                'Cannot add user privileges on account {0}. DETAIL: {1}'.
-                format(self.name, e))
+                f'Cannot add user privileges on account {self.name}. DETAIL: {e}')
             return False
 
     def remove_user(self, user):
@@ -228,10 +227,10 @@ class Account(db.Model):
             db.session.commit()
             return True
         except Exception as e:
+            current_app.logger.debug("Account operation exception details", exc_info=True)
             db.session.rollback()
             current_app.logger.error(
-                'Cannot revoke user privileges on account {0}. DETAIL: {1}'.
-                format(self.name, e))
+                f'Cannot revoke user privileges on account {self.name}. DETAIL: {e}')
             return False
 
     def update(self):
@@ -240,8 +239,7 @@ class Account(db.Model):
         """
         db_accounts = Account.query.all()
         list_db_accounts = [d.name for d in db_accounts]
-        current_app.logger.info("Found {} accounts in PowerDNS-Admin".format(
-            len(list_db_accounts)))
+        current_app.logger.info(f"Found {len(list_db_accounts)} accounts in PowerDNS-Admin")
         headers = {'X-API-Key': self.PDNS_API_KEY}
         try:
             jdata = utils.fetch_json(
@@ -250,9 +248,8 @@ class Account(db.Model):
                 headers=headers,
                 timeout=int(Setting().get('pdns_api_timeout')),
                 verify=Setting().get('verify_ssl_connections'))
-            list_jaccount = set(d['account'] for d in jdata if d['account'])
-            current_app.logger.info("Found {} accounts in PowerDNS".format(
-                len(list_jaccount)))
+            list_jaccount = {d['account'] for d in jdata if d['account']}
+            current_app.logger.info(f"Found {len(list_jaccount)} accounts in PowerDNS")
 
             try:
                 # Remove accounts that don't exist any more
@@ -262,19 +259,19 @@ class Account(db.Model):
                     account_id = self.get_id_by_name(account_name)
                     if not account_id:
                         continue
-                    current_app.logger.info("Deleting account for {0}".format(account_name))
+                    current_app.logger.info(f"Deleting account for {account_name}")
                     account = db.session.get(Account, account_id)
                     account.delete_account(commit=False)
             except Exception as e:
+                current_app.logger.debug("Account operation exception details", exc_info=True)
                 current_app.logger.error(
-                    'Can not delete account from DB. DETAIL: {0}'.format(e))
-                current_app.logger.debug(traceback.format_exc())
+                    f'Can not delete account from DB. DETAIL: {e}')
 
             for account_name in list_jaccount:
                 account_id = self.get_id_by_name(account_name)
                 if account_id:
                     continue
-                current_app.logger.info("Creating account for {0}".format(account_name))
+                current_app.logger.info(f"Creating account for {account_name}")
                 account = Account(name=account_name)
                 db.session.add(account)
 
@@ -285,7 +282,8 @@ class Account(db.Model):
                 'msg': 'Account table has been updated successfully'
             }
         except Exception as e:
+            current_app.logger.debug("Account operation exception details", exc_info=True)
             db.session.rollback()
             current_app.logger.error(
-                'Cannot update account table. Error: {0}'.format(e))
+                f'Cannot update account table. Error: {e}')
             return {'status': 'error', 'msg': 'Cannot update account table'}
