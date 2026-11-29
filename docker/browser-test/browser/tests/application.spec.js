@@ -289,6 +289,21 @@ test('zone template record fields remain readable while editing', async ({ page 
     await expect(editRow.locator(`#${fieldId}`)).toHaveClass(/form-select/);
   }
 
+  const dataInput = editRow.locator('#current_edit_record_data');
+  const helper = page.locator('#modal_custom_record');
+  await editRow.locator('#record_type').selectOption('A');
+  await dataInput.click();
+  await expect(helper).toBeHidden();
+
+  await editRow.locator('#record_type').selectOption('MX');
+  await dataInput.click();
+  await expect(helper).toBeVisible();
+  await helper.locator('#record-helper-mx-0').fill('10');
+  await helper.locator('#record-helper-mx-1').fill('mail.example.org');
+  await helper.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(helper).toBeHidden();
+  await expect(editRow.locator('#current_edit_record_data')).toHaveValue('10 mail.example.org.');
+
   await editRow.locator('#edit-row-focus').fill('compact-action-check');
   await editRow.locator('#record_type').selectOption('A');
   await editRow.locator('#current_edit_record_data').fill('192.0.2.42');
