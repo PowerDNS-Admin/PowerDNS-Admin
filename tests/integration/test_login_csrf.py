@@ -5,6 +5,7 @@ import pytest
 
 from powerdnsadmin.lib.totp import LegacyTOTP
 from powerdnsadmin.models.base import db
+from powerdnsadmin.models.setting import Setting
 from powerdnsadmin.models.user import User
 
 
@@ -350,6 +351,21 @@ def test_expired_login_csrf_clears_authentication_and_returns_fresh_form(
     assert dashboard_redirect.status_code == 302
     assert dashboard_redirect.headers['Location'].rstrip('/').endswith(
         '/dashboard')
+
+
+def test_disabled_signup_returns_not_found_for_get_and_post(app, client, initial_data):
+    registration = client.get('/register')
+    assert registration.status_code == 200
+    token = csrf_token(registration)
+
+    with app.app_context():
+        assert Setting().set('signup_enabled', False)
+    try:
+        assert client.get('/register').status_code == 404
+        assert client.post('/register', data={'_csrf_token': token}).status_code == 404
+    finally:
+        with app.app_context():
+            assert Setting().set('signup_enabled', True)
 
 
 def test_expired_registration_csrf_does_not_create_user_and_returns_fresh_form(
