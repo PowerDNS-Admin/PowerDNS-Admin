@@ -137,6 +137,16 @@ def get_user_apikeys(domain_name=None):
     ]
 
 
+def _user_confirmed(value):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value in ('0', '1'):
+        return value == '1'
+    abort(400, description='confirmed must be a Boolean or a legacy 0 or 1 value')
+
+
 def get_role_id(role_name, role_id=None):
     if role_id:
         if role_name:
@@ -790,7 +800,7 @@ def api_create_user():
     lastname = data.get('lastname', None)
     email = data.get('email', None)
     otp_secret = data.get('otp_secret', None)
-    confirmed = data.get('confirmed', None)
+    confirmed = _user_confirmed(data.get('confirmed'))
     role_name = data.get('role_name', None)
     role_id = data.get('role_id', None)
 
@@ -798,12 +808,6 @@ def api_create_user():
     if not username:
         current_app.logger.debug(f'Invalid username {username}')
         abort(400)
-    if not confirmed:
-        confirmed = False
-    elif confirmed is not True:
-        current_app.logger.debug(f'Invalid confirmed {confirmed}')
-        abort(400)
-
     if otp_secret and (
             getattr(current_user, 'role', None) is None
             or current_user.role.name != 'Administrator'):
@@ -838,7 +842,7 @@ def api_create_user():
         role_id=role_id,
         email=email,
         otp_secret=otp_secret,
-        confirmed=confirmed,
+        confirmed=confirmed if confirmed is not None else False,
     )
     try:
         result = user.create_local_user()
@@ -877,7 +881,7 @@ def api_update_user(user_id):
     lastname = data.get('lastname', None)
     email = data.get('email', None)
     otp_secret = data.get('otp_secret', None)
-    confirmed = data.get('confirmed', None)
+    confirmed = _user_confirmed(data.get('confirmed'))
     role_name = data.get('role_name', None)
     role_id = data.get('role_id', None)
 
