@@ -301,18 +301,30 @@ def record_changelog(domain_name, record_name, record_type):
     return render_template('domain_changelog.html', domain=domain, allHistoryChanges=changes_set,
                             record_name = record_name, record_type = record_type)
 
+def _zone_account_id():
+    value = request.form.get('accountid')
+    if value in ('', '0'):
+        return 0
+    if value is None or not value.isascii() or not value.isdecimal() or len(value) > 10:
+        abort(400, description='Please use a valid Account')
+    account_id = int(value)
+    if not 0 < account_id <= 2**31 - 1 or db.session.get(Account, account_id) is None:
+        abort(400, description='Please use a valid Account')
+    return account_id
+
+
 @domain_bp.route('/add', methods=['GET', 'POST'])
 @login_required
 @can_create_domain
 def add():
     templates = DomainTemplate.query.all()
     if request.method == 'POST':
+        account_id = _zone_account_id()
         try:
             domain_name = request.form.getlist('domain_name')[0]
             domain_type = request.form.getlist('radio_type')[0]
             domain_template = request.form.getlist('domain_template')[0]
             soa_edit_api = request.form.getlist('radio_type_soa_edit_api')[0]
-            account_id = request.form.getlist('accountid')[0]
             catalog_name = request.form.get('catalog_name') or None
 
             if ' ' in domain_name or not domain_name or not domain_type:
@@ -328,7 +340,7 @@ def add():
                 user_accounts_ids = current_user.get_accounts()
                 user_accounts_ids = [x.id for x in user_accounts_ids]
                 # User may not create domains without Account
-                if int(account_id) == 0 or int(account_id) not in user_accounts_ids:
+                if account_id not in user_accounts_ids:
                     return render_template(
                         'errors/400.html',
                         msg="Please use a valid Account"), 400
@@ -667,8 +679,7 @@ def change_account(domain_name):
     if not domain:
         abort(404)
 
-    account_id = request.form.get('accountid')
-    status = Domain(name=domain.name).assoc_account(account_id)
+    status = Domain(name=domain.name).assoc_account(_zone_account_id())
     if status['status']:
         return redirect(url_for('domain.setting', domain_name=domain.name))
     else:
