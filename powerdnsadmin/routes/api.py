@@ -897,7 +897,10 @@ def api_update_user(user_id):
         user.password = password
         if not plain_text_password:
             user.rotate_session_version()
-    user.plain_text_password = plain_text_password or ''
+    if plain_text_password is not None:
+        user.plain_text_password = plain_text_password or None
+    elif hasattr(user, 'plain_text_password'):
+        user.plain_text_password = None
     if firstname is not None:
         user.firstname = firstname
     if lastname is not None:
