@@ -32,10 +32,9 @@ def main():
             "bg_domain_updates": False,
         }
         for name, value in settings.items():
-            setting = Setting()
-            if setting.deployment_source(name) and setting.get(name) == value:
+            if Setting().deployment_source(name):
                 continue
-            if not setting.set(name, value):
+            if not Setting().set(name, value):
                 raise RuntimeError(f"Could not seed setting: {name}")
 
         # A stored URL is not enough: fail startup unless the configured

@@ -114,62 +114,91 @@
                                 {% endif %}
 
                                 <div class="tab-pane fade" id="tabs-authentication">
-                                    <form action="{{ user_profile }}" method="post">
-                                        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
-                                        <div class="form-check">
-                                            <input type="checkbox" id="otp_toggle" class="form-check-input otp_toggle"
-                                                   {% if current_user.otp_secret %}checked{% endif %}>
-                                            <label class="form-check-label" for="otp_toggle">Enable Two Factor Authentication</label>
-                                            {% if current_user.otp_secret_pending_confirmation() %}
-                                                <div id="token_information">
-                                                    <p>
-                                                        <img id="qrcode" src="{{ url_for('user.qrcode') }}"
-                                                             alt="QR code for two factor authentication setup">
-                                                    </p>
-                                                    <div style="position: relative; left: 15px">
-                                                        Your secret key is:
-                                                        <br/>
-                                                        <form>
-                                                            <input type=text id="otp_secret"
-                                                                   value={{ current_user.otp_secret }} readonly>
-                                                            <button type=button
-                                                                    style="position:relative; right:28px"
-                                                                    onclick="copy_otp_secret_to_clipboard()">
-                                                                <i class="fa-solid fa-clipboard"></i>
-                                                            </button>
-                                                            <br/>
-                                                            <span style="color: red;" id="copy_tooltip"
-                                                                  style="visibility:collapse">Copied.</span>
-                                                        </form>
-                                                    </div>
-                                                    You can use Google Authenticator
-                                                    (<a target="_blank"
-                                                        href="https://play.google.com/store/apps/details?id=com.google.android.apps.authenticator2"><i
-                                                    class="fa-brands fa-google-play"></i>Android</a>
-                                                    - <a target="_blank"
-                                                         href="https://apps.apple.com/us/app/google-authenticator/id388497605"><i
-                                                    class="fa-brands fa-app-store-ios"></i>iOS</a>)
-                                                    or FreeOTP
-                                                    (<a target="_blank"
-                                                        href="https://play.google.com/store/apps/details?id=org.fedorahosted.freeotp&hl=en"><i
-                                                    class="fa-brands fa-google-play"></i>Android</a>
-                                                    - <a target="_blank"
-                                                         href="https://itunes.apple.com/en/app/freeotp-authenticator/id872559395?mt=8"><i
-                                                    class="fa-brands fa-app-store-ios"></i>iOS</a>)
-                                                    on your smartphone to scan the QR code.
-                                                    <br/>
-                                                    <p style="color: red; font-style: italic; font-weight: bold;">
-                                                        Make sure only you can see this QR Code and
-                                                                secret key and
-                                                                nobody can capture them.
-                                                    </p>
-                                                </div>
-                                            {% elif current_user.otp_secret %}
-                                                <p>Two-factor authentication is enabled. A current authentication code is required to turn it off.</p>
-                                            {% endif %}
+                                    <div class="form-check">
+                                        <input type="checkbox" id="otp_toggle" class="form-check-input otp_toggle"
+                                               {% if current_user.otp_secret %}checked{% endif %}>
+                                        <label class="form-check-label" for="otp_toggle">Enable Two Factor Authentication</label>
+                                    </div>
+                                    <p id="otp_enrollment_help"
+                                       class="text-muted mt-2 {% if current_user.otp_secret or current_user.otp_secret_pending_confirmation() %}d-none{% endif %}">
+                                        Turning this on generates a secret for your authenticator app.
+                                        Two-factor authentication stays inactive until you enter the code
+                                        generated from that secret.
+                                    </p>
+                                    <div id="otp_enrollment"
+                                         class="mt-3 {% if not current_user.otp_secret_pending_confirmation() %}d-none{% endif %}">
+                                        <p>
+                                            <img id="qrcode"
+                                                 {% if current_user.otp_secret_pending_confirmation() %}src="{{ url_for('user.qrcode') }}"{% endif %}
+                                                 alt="QR code for two factor authentication setup">
+                                        </p>
+                                        <label for="otp_secret">Your secret key is:</label>
+                                        <div class="input-group mb-2">
+                                            <input type="text" class="form-control" id="otp_secret"
+                                                   value="{{ current_user.otp_pending_secret or '' }}" readonly>
+                                            <button type="button" class="btn btn-outline-secondary"
+                                                    onclick="copy_otp_secret_to_clipboard()"
+                                                    aria-label="Copy OTP secret">
+                                                <i class="fa-solid fa-clipboard"></i>
+                                            </button>
                                         </div>
-                                        <!-- /.form-group -->
-                                    </form>
+                                        <span class="text-success" id="copy_tooltip"
+                                              style="visibility:hidden">Copied.</span>
+                                        <p class="mt-2">
+                                            You can use Google Authenticator
+                                            (<a target="_blank"
+                                                href="https://play.google.com/store/apps/details?id=com.google.android.apps.authenticator2"><i
+                                                class="fa-brands fa-google-play"></i>Android</a>
+                                            - <a target="_blank"
+                                                 href="https://apps.apple.com/us/app/google-authenticator/id388497605"><i
+                                                class="fa-brands fa-app-store-ios"></i>iOS</a>)
+                                            or FreeOTP
+                                            (<a target="_blank"
+                                                href="https://play.google.com/store/apps/details?id=org.fedorahosted.freeotp&hl=en"><i
+                                                class="fa-brands fa-google-play"></i>Android</a>
+                                            - <a target="_blank"
+                                                 href="https://itunes.apple.com/en/app/freeotp-authenticator/id872559395?mt=8"><i
+                                                class="fa-brands fa-app-store-ios"></i>iOS</a>)
+                                            on your smartphone to scan the QR code.
+                                        </p>
+                                        <p class="text-danger fst-italic fw-bold">
+                                            Make sure only you can see this QR code and secret key,
+                                            and that nobody can capture them.
+                                        </p>
+                                        <form id="otp_enrollment_form">
+                                            <div class="mb-3">
+                                                <label for="otp_confirmation_token">Authentication code</label>
+                                                <input type="text" class="form-control"
+                                                       id="otp_confirmation_token"
+                                                       name="otp_confirmation_token"
+                                                       inputmode="numeric" pattern="[0-9]*" maxlength="6"
+                                                       autocomplete="one-time-code" required>
+                                            </div>
+                                            <div id="otp_enrollment_error" class="text-danger mb-2 d-none"
+                                                 role="alert"></div>
+                                            <button type="submit" class="btn btn-primary"
+                                                    id="otp_confirm_button">
+                                                Verify Code and Enable
+                                            </button>
+                                            <button type="button" class="btn btn-outline-secondary"
+                                                    id="otp_cancel_enrollment">
+                                                Cancel Enrollment
+                                            </button>
+                                        </form>
+                                    </div>
+                                    <div id="otp_enabled_status"
+                                         class="mt-3 {% if not current_user.otp_secret %}d-none{% endif %}">
+                                        <p>Two-factor authentication is enabled. A current authentication code is required to turn it off.</p>
+                                        {% if current_user.otp_secret_is_legacy %}
+                                            <div class="callout callout-warning">
+                                                This enrollment uses a legacy-strength secret key. It
+                                                keeps working, but it no longer meets current
+                                                cryptographic recommendations. To upgrade it, turn
+                                                two-factor authentication off and back on, then scan
+                                                the new QR code with your authenticator app.
+                                            </div>
+                                        {% endif %}
+                                    </div>
                                 </div>
                                 <!-- /.tab-pane -->
                             </div>
@@ -199,46 +228,153 @@
             }
         }
 
-        // handle checkbox toggling
-        $('.otp_toggle').on('change', function () {
-            var checkbox = $(this);
-            var enable_otp = checkbox.prop('checked');
-            var was_enabled = !enable_otp;
-            var otp_token = '';
-            if (was_enabled) {
-                otp_token = window.prompt('Enter the current authentication code to turn off two-factor authentication.');
-                if (!otp_token) {
-                    checkbox.prop('checked', true);
-                    return;
-                }
-            }
+        var otpQrcodeUrl = {{ url_for('user.qrcode')|tojson|safe }};
+
+        function otpErrorMessage(jqXHR, fallback) {
+            var message = fallback;
+            try {
+                message = JSON.parse(jqXHR.responseText).msg || message;
+            } catch (ignore) {}
+            return message;
+        }
+
+        function postOtpChange(data) {
             var postdata = {
                 'action': 'enable_otp',
-                'data': {
-                    'enable_otp': enable_otp,
-                    'otp_token': otp_token
-                },
+                'data': data,
                 '_csrf_token': '{{ csrf_token() }}'
             };
-            $.ajax({
+            return $.ajax({
                 type: 'POST',
                 url: $SCRIPT_ROOT + '/user/profile',
                 data: JSON.stringify(postdata),
                 contentType: 'application/json; charset=utf-8',
-                dataType: 'json',
-                success: function () {
-                    sessionStorage.setItem('powerdnsAdminProfileTab', '#tabs-authentication');
-                    window.location.reload();
-                },
-                error: function (jqXHR) {
-                    checkbox.prop('checked', was_enabled);
-                    var message = 'Could not change two-factor authentication.';
-                    try {
-                        message = JSON.parse(jqXHR.responseText).msg || message;
-                    } catch (ignore) {}
-                    showErrorModal(message);
-                }
+                dataType: 'json'
             });
+        }
+
+        function setOtpEnrollmentError(message) {
+            var error = $('#otp_enrollment_error');
+            if (message) {
+                error.text(message).removeClass('d-none');
+            } else {
+                error.text('').addClass('d-none');
+            }
+        }
+
+        function showOtpEnrollment(secret) {
+            $('#otp_enabled_status').addClass('d-none');
+            $('#otp_enrollment_help').addClass('d-none');
+            $('#otp_enrollment').removeClass('d-none');
+            $('#otp_secret').val(secret);
+            $('#qrcode').attr('src', otpQrcodeUrl + '?_=' + Date.now());
+            $('#otp_confirmation_token').val('');
+            setOtpEnrollmentError('');
+            $('#otp_confirmation_token').trigger('focus');
+        }
+
+        function hideOtpEnrollment() {
+            $('#otp_enrollment').addClass('d-none');
+            $('#otp_secret').val('');
+            $('#qrcode').removeAttr('src');
+            $('#otp_confirmation_token').val('');
+            setOtpEnrollmentError('');
+        }
+
+        function showOtpEnabled() {
+            hideOtpEnrollment();
+            $('.otp_toggle').prop('checked', true);
+            $('#otp_enabled_status').removeClass('d-none');
+            $('#otp_enrollment_help').addClass('d-none');
+        }
+
+        function showOtpDisabled() {
+            hideOtpEnrollment();
+            $('.otp_toggle').prop('checked', false);
+            $('#otp_enabled_status').addClass('d-none');
+            $('#otp_enrollment_help').removeClass('d-none');
+        }
+
+        // handle checkbox toggling
+        $('.otp_toggle').on('change', function () {
+            var checkbox = $(this);
+            var enable_otp = checkbox.prop('checked');
+
+            if (enable_otp) {
+                checkbox.prop('checked', false);
+                postOtpChange({'enable_otp': true})
+                    .done(function (response) {
+                        if (response.status === 'pending' && response.otp_secret) {
+                            showOtpEnrollment(response.otp_secret);
+                        } else {
+                            showErrorModal(response.msg || 'Could not start two-factor authentication enrollment.');
+                        }
+                    })
+                    .fail(function (jqXHR) {
+                        showErrorModal(otpErrorMessage(
+                            jqXHR, 'Could not start two-factor authentication enrollment.'));
+                    });
+                return;
+            }
+
+            var otp_token = window.prompt('Enter the current authentication code to turn off two-factor authentication.');
+            otp_token = (otp_token || '').trim();
+            if (!otp_token) {
+                checkbox.prop('checked', true);
+                return;
+            }
+            postOtpChange({'enable_otp': false, 'otp_token': otp_token})
+                .done(function () {
+                    showOtpDisabled();
+                })
+                .fail(function (jqXHR) {
+                    checkbox.prop('checked', true);
+                    showErrorModal(otpErrorMessage(
+                        jqXHR, 'Could not disable two-factor authentication.'));
+                });
+        });
+
+        $('#otp_enrollment_form').on('submit', function (event) {
+            event.preventDefault();
+            var otp_token = $('#otp_confirmation_token').val().trim();
+            if (!otp_token) {
+                setOtpEnrollmentError('Enter the authentication code generated for the new secret.');
+                return;
+            }
+
+            var confirmButton = $('#otp_confirm_button');
+            confirmButton.prop('disabled', true);
+            postOtpChange({'enable_otp': true, 'otp_token': otp_token})
+                .done(function (response) {
+                    if (response.status === 'ok' && response.enabled) {
+                        showOtpEnabled();
+                    } else {
+                        setOtpEnrollmentError(response.msg || 'Could not verify the authentication code.');
+                    }
+                })
+                .fail(function (jqXHR) {
+                    setOtpEnrollmentError(otpErrorMessage(
+                        jqXHR, 'Could not verify the authentication code.'));
+                })
+                .always(function () {
+                    confirmButton.prop('disabled', false);
+                });
+        });
+
+        $('#otp_cancel_enrollment').on('click', function () {
+            var cancelButton = $(this);
+            cancelButton.prop('disabled', true);
+            postOtpChange({'enable_otp': false})
+                .done(function () {
+                    window.location.reload();
+                })
+                .fail(function (jqXHR) {
+                    setOtpEnrollmentError(otpErrorMessage(
+                        jqXHR, 'Could not cancel two-factor authentication enrollment.'));
+                })
+                .always(function () {
+                    cancelButton.prop('disabled', false);
+                });
         });
     </script>
 {% endblock %}

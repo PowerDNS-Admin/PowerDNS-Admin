@@ -7,8 +7,10 @@ import pytest
 
 from powerdnsadmin.models.base import db
 from powerdnsadmin.models.auth_attempt import AuthAttempt
+from powerdnsadmin.models.domain import Domain
 from powerdnsadmin.models.domain_template import DomainTemplate
 from powerdnsadmin.models.domain_template_record import DomainTemplateRecord
+from powerdnsadmin.models.domain_user import DomainUser
 from powerdnsadmin.models.role import Role
 from powerdnsadmin.models.setting import Setting
 from powerdnsadmin.models.user import User
@@ -142,6 +144,26 @@ def test_api_user_can_still_update_own_profile(
         assert target.firstname == 'Updated safely'
         assert target.role.name == 'User'
         assert target.password == before_password
+
+
+def test_api_user_can_still_update_own_password_with_local_auth(
+        app, client, role_security_users):
+    replacement = 'ReplacementLocalPassword123!'
+    response = client.put(
+        '/api/v1/pdnsadmin/users/{}'.format(
+            role_security_users['target_id']),
+        headers=role_security_users['target_headers'],
+        json={'plain_text_password': replacement},
+    )
+
+    assert response.status_code == 204
+    with app.app_context():
+        target = User.query.filter_by(
+            username=role_security_users['target_username']).one()
+        verifier = User(username=target.username,
+                        plain_text_password=replacement,
+                        reload_info=False)
+        assert verifier.check_password(target.password)
 
 
 @pytest.mark.parametrize('role_payload', [
@@ -464,7 +486,7 @@ def test_web_operator_can_still_edit_a_basic_setting(
 
 def test_web_operator_cannot_disable_administrator_mfa(
         app, client, role_security_users, test_admin_user):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp_secret(app, test_admin_user, secret)
     try:
         login_with_password(
@@ -493,7 +515,7 @@ def test_web_operator_cannot_disable_administrator_mfa(
 
 def test_web_operator_cannot_remove_own_mfa_without_the_current_code(
         app, client, role_security_users):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     username = role_security_users['operator_username']
     login_with_password(
         client,
@@ -536,7 +558,7 @@ def test_web_operator_cannot_remove_own_mfa_without_the_current_code(
 
 def test_web_operator_can_disable_mfa_for_another_user(
         app, client, role_security_users):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     username = role_security_users['target_username']
     set_otp_secret(app, username, secret)
     try:
@@ -559,24 +581,101 @@ def test_web_operator_can_disable_mfa_for_another_user(
         set_otp_secret(app, username, '')
 
 
-def test_web_operator_cannot_delete_an_administrator(
-        app, client, role_security_users, test_admin_user):
-    csrf_token, _ = csrf_token_for_manage_user(
-        client, role_security_users['operator_headers'])
-    response = client.post(
+def _post_manage_user(client, headers, action, username):
+    csrf_token, _ = csrf_token_for_manage_user(client, headers)
+    return client.post(
         '/admin/manage-user',
-        headers=role_security_users['operator_headers'],
+        headers=headers,
         json={
-            'action': 'delete_user',
-            'data': test_admin_user,
+            'action': action,
+            'data': username,
             '_csrf_token': csrf_token,
         },
+    )
+
+
+def test_web_operator_cannot_delete_an_administrator(
+        app, client, role_security_users, test_admin_user):
+    response = _post_manage_user(
+        client,
+        role_security_users['operator_headers'],
+        'delete_user',
+        test_admin_user,
     )
 
     assert response.status_code == 400
     assert 'Administrator' in response.get_json()['msg']
     with app.app_context():
         assert User.query.filter_by(username=test_admin_user).one()
+
+
+def test_web_operator_cannot_revoke_administrator_privileges(
+        app, client, role_security_users, test_admin_user):
+    domain_name = 'revoke-probe.example'
+    with app.app_context():
+        administrator_id = User.query.filter_by(
+            username=test_admin_user).one().id
+        domain = Domain(name=domain_name)
+        db.session.add(domain)
+        db.session.commit()
+        domain_id = domain.id
+        db.session.add(DomainUser(
+            domain_id=domain_id, user_id=administrator_id))
+        db.session.commit()
+
+    try:
+        response = _post_manage_user(
+            client,
+            role_security_users['operator_headers'],
+            'revoke_user_privileges',
+            test_admin_user,
+        )
+
+        assert response.status_code == 400
+        assert 'Administrator' in response.get_json()['msg']
+        with app.app_context():
+            assert DomainUser.query.filter_by(
+                domain_id=domain_id, user_id=administrator_id).count() == 1
+    finally:
+        with app.app_context():
+            DomainUser.query.filter_by(
+                domain_id=domain_id, user_id=administrator_id).delete()
+            Domain.query.filter_by(id=domain_id).delete()
+            db.session.commit()
+
+
+def test_web_operator_can_revoke_privileges_for_another_user(
+        app, client, role_security_users):
+    domain_name = 'revoke-target.example'
+    target_username = role_security_users['target_username']
+    target_id = role_security_users['target_id']
+    with app.app_context():
+        domain = Domain(name=domain_name)
+        db.session.add(domain)
+        db.session.commit()
+        domain_id = domain.id
+        db.session.add(DomainUser(
+            domain_id=domain_id, user_id=target_id))
+        db.session.commit()
+
+    try:
+        response = _post_manage_user(
+            client,
+            role_security_users['operator_headers'],
+            'revoke_user_privileges',
+            target_username,
+        )
+
+        assert response.status_code == 200
+        with app.app_context():
+            assert DomainUser.query.filter_by(
+                domain_id=domain_id, user_id=target_id).count() == 0
+    finally:
+        with app.app_context():
+            DomainUser.query.filter_by(
+                domain_id=domain_id, user_id=target_id).delete()
+            Domain.query.filter_by(id=domain_id).delete()
+            db.session.commit()
 
 
 def test_blank_password_page_lists_an_empty_hash(
