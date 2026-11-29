@@ -1261,6 +1261,7 @@ paths:
       security:
         - basicAuth: []
       summary: Modify a specific User on the server with supplied parameters
+      description: When users modify their own account, password and plain_text_password require credentials authenticated by the local database for the same request. LDAP-authenticated users cannot create or change a local password through this endpoint.
       operationId: api_update_user
       tags:
         - user

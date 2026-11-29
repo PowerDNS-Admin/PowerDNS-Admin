@@ -9,6 +9,7 @@ from ..models.user import User, Anonymous
 from ..models.setting import Setting
 from ..lib.avatar import avatar_initials, initials_avatar_svg
 from ..lib.password_login import otp_confirmation_blocked
+from .auth_session import browser_session_authenticated
 from .index import password_policy_check
 
 
@@ -43,7 +44,13 @@ def profile():
     if request.method == 'GET':
         return render_template('user_profile.html')
     if request.method == 'POST':
-        if session['authentication_type'] == 'LOCAL':
+        if not browser_session_authenticated():
+            current_app.logger.warning(
+                'Rejected profile update for user {0} outside an authenticated browser session'
+                .format(current_user.username))
+            abort(403)
+
+        if session.get('authentication_type') == 'LOCAL':
             firstname = request.form.get('firstname', '').strip()
             lastname = request.form.get('lastname', '').strip()
             email = request.form.get('email', '').strip()
@@ -58,7 +65,7 @@ def profile():
             jdata = request.json
             data = jdata['data']
             if jdata['action'] == 'enable_otp':
-                if session['authentication_type'] in ['LOCAL', 'LDAP']:
+                if session.get('authentication_type') in ['LOCAL', 'LDAP']:
                     enable_otp = data['enable_otp']
                     # A password or a stolen session cannot turn off or
                     # replace a secret that is already enrolled.
@@ -177,7 +184,7 @@ def image():
 
     setting = Setting()
 
-    if session['authentication_type'] == 'LDAP':
+    if session.get('authentication_type') == 'LDAP':
         search_filter = '(&({0}={1}){2})'.format(setting.get('ldap_filter_username'),
                                                  current_user.username,
                                                  setting.get('ldap_filter_basic'))

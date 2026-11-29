@@ -146,6 +146,26 @@ def test_api_user_can_still_update_own_profile(
         assert target.password == before_password
 
 
+def test_api_user_can_still_update_own_password_with_local_auth(
+        app, client, role_security_users):
+    replacement = 'ReplacementLocalPassword123!'
+    response = client.put(
+        '/api/v1/pdnsadmin/users/{}'.format(
+            role_security_users['target_id']),
+        headers=role_security_users['target_headers'],
+        json={'plain_text_password': replacement},
+    )
+
+    assert response.status_code == 204
+    with app.app_context():
+        target = User.query.filter_by(
+            username=role_security_users['target_username']).one()
+        verifier = User(username=target.username,
+                        plain_text_password=replacement,
+                        reload_info=False)
+        assert verifier.check_password(target.password)
+
+
 @pytest.mark.parametrize('role_payload', [
     pytest.param({'role_name': 'Administrator'}, id='role_name'),
     pytest.param('role_id', id='role_id'),

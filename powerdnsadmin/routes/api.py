@@ -887,6 +887,13 @@ def api_update_user(user_id):
     if authorization_error:
         raise NotEnoughPrivileges(message=authorization_error)
 
+    password_change_requested = (
+        password is not None or plain_text_password is not None)
+    if (password_change_requested and user.id == current_user.id
+            and getattr(g, 'basic_auth_method', None) != 'LOCAL'):
+        raise NotEnoughPrivileges(
+            message='Externally authenticated users cannot set a local password')
+
     if username:
         if username != user.username:
             current_app.logger.error(

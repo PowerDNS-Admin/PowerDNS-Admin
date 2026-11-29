@@ -1,13 +1,16 @@
 import json
 import re
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+import bcrypt
 import pyotp
 
 from powerdnsadmin.lib.password_login import register_otp_failure
 from powerdnsadmin.models.base import db
 from powerdnsadmin.models.history import History
+from powerdnsadmin.models.role import Role
 from powerdnsadmin.models.setting import Setting
 from powerdnsadmin.models.user import User
 
@@ -36,6 +39,41 @@ def login(client, app, username=None, password=None):
     return response
 
 
+def basic_auth_headers(username, password):
+    credentials = b64encode(
+        '{0}:{1}'.format(username, password).encode('utf-8')).decode('utf-8')
+    return {'Authorization': 'Basic {0}'.format(credentials)}
+
+
+def create_ldap_managed_user(app, username, role_name='Administrator'):
+    with app.app_context():
+        role = Role.query.filter_by(name=role_name).one()
+        user = User(username=username,
+                    firstname='LDAP',
+                    lastname='Managed',
+                    email='{0}@example.org'.format(username),
+                    role_id=role.id,
+                    reload_info=False)
+        user.create_user()
+
+
+def ldap_password_validator(username, password):
+    def validate(self, method, src_ip='', trust_user=False):
+        return (method == 'LDAP' and self.username == username
+                and self.password == password)
+
+    return validate
+
+
+def assert_profile_backdoor_not_written(app, username):
+    with app.app_context():
+        db.session.expire_all()
+        account = User.query.filter_by(username=username).one()
+        assert account.password == '*'
+        assert account.firstname == 'LDAP'
+        assert account.lastname == 'Managed'
+
+
 def set_otp(app, username, secret):
     with app.app_context():
         account = User.query.filter_by(username=username).one()
@@ -46,6 +84,156 @@ def set_otp(app, username, secret):
         account.otp_lockouts = 0
         db.session.commit()
         return account.id
+
+
+def test_failed_local_login_does_not_mark_the_session_as_local(
+        app, client, initial_data):
+    login_page = client.get('/login')
+    response = client.post(
+        '/login',
+        data={
+            'username': 'not-a-user',
+            'password': 'not-the-password',
+            'auth_method': 'LOCAL',
+            '_csrf_token': csrf_token(login_page),
+        },
+    )
+
+    assert response.status_code == 200
+    assert b'Invalid credentials' in response.data
+    with client.session_transaction() as session:
+        assert 'authentication_type' not in session
+
+
+def test_ldap_basic_identity_cannot_set_a_local_password_through_profile(
+        app, client, initial_data, monkeypatch):
+    username = 'ldap-profile-admin'
+    ldap_password = 'DevPassword123!'
+    replacement_password = 'NewLocalPass1!'
+    create_ldap_managed_user(app, username)
+    monkeypatch.setattr(User, 'is_validate',
+                        ldap_password_validator(username, ldap_password))
+
+    login_page = client.get('/login')
+    token = csrf_token(login_page)
+    failed_login = client.post(
+        '/login',
+        data={
+            'username': 'not-a-user',
+            'password': 'not-the-password',
+            'auth_method': 'LOCAL',
+            '_csrf_token': token,
+        },
+    )
+    assert b'Invalid credentials' in failed_login.data
+
+    response = client.post(
+        '/user/profile?auth_method=LDAP',
+        headers=basic_auth_headers(username, ldap_password),
+        data={
+            'firstname': 'Kept',
+            'lastname': 'Access',
+            'email': '{0}@example.org'.format(username),
+            'password': replacement_password,
+            '_csrf_token': token,
+        },
+    )
+
+    assert response.status_code == 403
+    assert_profile_backdoor_not_written(app, username)
+
+
+def test_request_authenticated_profile_post_cannot_use_stale_local_state(
+        app, client, initial_data, monkeypatch):
+    username = 'ldap-stale-session-admin'
+    ldap_password = 'DevPassword123!'
+    create_ldap_managed_user(app, username)
+    monkeypatch.setattr(User, 'is_validate',
+                        ldap_password_validator(username, ldap_password))
+
+    login_page = client.get('/login')
+    token = csrf_token(login_page)
+    with client.session_transaction() as session:
+        session['authentication_type'] = 'LOCAL'
+
+    response = client.post(
+        '/user/profile?auth_method=LDAP',
+        headers=basic_auth_headers(username, ldap_password),
+        data={
+            'firstname': 'Kept',
+            'lastname': 'Access',
+            'email': '{0}@example.org'.format(username),
+            'password': 'NewLocalPass1!',
+            '_csrf_token': token,
+        },
+    )
+
+    assert response.status_code == 403
+    assert_profile_backdoor_not_written(app, username)
+
+
+def test_ldap_basic_identity_cannot_set_a_local_password_through_user_api(
+        app, client, initial_data, monkeypatch):
+    username = 'ldap-api-profile-admin'
+    ldap_password = 'DevPassword123!'
+    create_ldap_managed_user(app, username)
+    monkeypatch.setattr(User, 'is_validate',
+                        ldap_password_validator(username, ldap_password))
+    with app.app_context():
+        user_id = User.query.filter_by(username=username).one().id
+
+    password_hash = bcrypt.hashpw(
+        b'NewLocalPass1!', bcrypt.gensalt()).decode('utf-8')
+    for payload in (
+            {'plain_text_password': 'NewLocalPass1!'},
+            {'password': password_hash}):
+        response = client.put(
+            '/api/v1/pdnsadmin/users/{0}?auth_method=LDAP'.format(user_id),
+            headers=basic_auth_headers(username, ldap_password),
+            json=payload,
+        )
+
+        assert response.status_code == 401
+        assert 'local password' in response.get_json()['msg']
+    assert_profile_backdoor_not_written(app, username)
+
+
+def test_ldap_browser_session_cannot_set_a_local_password(
+        app, client, initial_data, monkeypatch):
+    username = 'ldap-browser-admin'
+    ldap_password = 'DevPassword123!'
+    create_ldap_managed_user(app, username)
+    monkeypatch.setattr(User, 'is_validate',
+                        ldap_password_validator(username, ldap_password))
+
+    login_page = client.get('/login')
+    login_response = client.post(
+        '/login',
+        data={
+            'username': username,
+            'password': ldap_password,
+            'auth_method': 'LDAP',
+            '_csrf_token': csrf_token(login_page),
+        },
+    )
+    assert login_response.status_code == 302
+    with client.session_transaction() as session:
+        assert session['authentication_type'] == 'LDAP'
+
+    profile_page = client.get('/user/profile')
+    response = client.post(
+        '/user/profile',
+        data={
+            'firstname': 'Kept',
+            'lastname': 'Access',
+            'email': '{0}@example.org'.format(username),
+            'password': 'NewLocalPass1!',
+            '_csrf_token': csrf_token(profile_page),
+        },
+    )
+
+    assert response.status_code == 200
+    assert_profile_backdoor_not_written(app, username)
 
 
 def test_browser_and_api_basic_auth_honor_mfa(
@@ -549,6 +737,35 @@ def test_basic_auth_cannot_skip_forced_mfa_enrollment(
             },
         )
         assert allowed.status_code == 200
+    finally:
+        set_otp(app, test_admin_user, '')
+        _setting_value(app, 'otp_force', 'False')
+        _setting_value(app, 'otp_field_enabled', 'True')
+
+
+def test_forced_mfa_enrollment_does_not_leave_local_state_in_anonymous_session(
+        app, client, initial_data, test_admin_user):
+    _setting_value(app, 'otp_force', 'True')
+    _setting_value(app, 'otp_field_enabled', 'True')
+    set_otp(app, test_admin_user, '')
+    try:
+        login_page = client.get('/login')
+        response = client.post(
+            '/login',
+            data={
+                'username': app.config['TEST_ADMIN_USER'],
+                'password': app.config['TEST_ADMIN_PASSWORD'],
+                'auth_method': 'LOCAL',
+                '_csrf_token': csrf_token(login_page),
+            },
+        )
+
+        assert response.status_code == 302
+        assert response.headers['Location'].endswith('/welcome')
+        with client.session_transaction() as session:
+            assert 'welcome_user_id' in session
+            assert 'authentication_type' not in session
+        assert client.get('/welcome').status_code == 200
     finally:
         set_otp(app, test_admin_user, '')
         _setting_value(app, 'otp_force', 'False')

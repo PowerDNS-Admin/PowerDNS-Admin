@@ -175,8 +175,6 @@ def login():
         password = request.form.get('password', '')
         otp_token = request.form.get('otptoken')
         auth_method = request.form.get('auth_method', 'LOCAL')
-        session[
-            'authentication_type'] = 'LDAP' if auth_method != 'LOCAL' else 'LOCAL'
 
         source = authentication_source()
         if not credentials_bounded(username, password):
