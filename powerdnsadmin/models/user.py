@@ -98,7 +98,7 @@ class User(db.Model):
         db.Integer, nullable=False, default=0, server_default='0')
     session_version = db.Column(
         db.Integer, nullable=False, default=0, server_default='0')
-    confirmed = db.Column(db.SmallInteger, nullable=False, default=0)
+    confirmed = db.Column(db.Boolean, nullable=False, default=False)
     role_id = db.Column(db.Integer, db.ForeignKey('role.id'))
     role = db.relationship('Role', back_populates="users", lazy=True)
     accounts = None
@@ -791,7 +791,7 @@ class User(db.Model):
             if user.email != self.email:
                 user.email = self.email
                 if Setting().get('verify_user_email'):
-                    user.confirmed = 0
+                    user.confirmed = False
 
         if enable_otp is not None:
             user.otp_secret = ""
