@@ -5,7 +5,7 @@ a user's identity has been established, so they live here rather than in any
 one provider's route module.
 """
 import json
-from flask import current_app, has_request_context, session, redirect, url_for, request
+from flask import current_app, has_request_context, session, redirect, url_for, request, g
 from flask_login import login_user, logout_user, current_user
 
 from ..models.setting import Setting
@@ -50,6 +50,20 @@ def client_ip():
     if not request_ip:
         return ''
     return str(request_ip).replace('\x00', '')[:255]
+
+
+def browser_session_authenticated():
+    """Whether ``current_user`` is backed by this browser session.
+
+    Basic Authorization and REMOTE_USER identities are request credentials,
+    not proof that the sensitive self-service session state belongs to the
+    same account.
+    """
+    if not current_user.is_authenticated:
+        return False
+    if getattr(g, '_request_loader_authenticated', False):
+        return False
+    return str(session.get('_user_id') or '') == str(current_user.get_id())
 
 
 def record_user_event(msg, username, created_by, source_ip=None, **fields):
@@ -175,12 +189,13 @@ def signin_history(username, authenticator, success):
 # Prepare user to enter /welcome screen, otherwise they won't have permission to do so
 def prepare_welcome_user(user_id):
     logout_user()
+    session.pop('authentication_type', None)
     session['welcome_user_id'] = user_id
 
 
 # Handle user login, write history and, if set, handle showing the register_otp QR code.
-# if Setting for OTP on first login is enabled, and OTP field is also enabled,
-# but user isn't using it yet, enable OTP, get QR code and display it, logging the user out.
+# If OTP on first login is enabled, and OTP field is also enabled,
+# but user isn't using it yet, start verified enrollment, get the QR code and display it, logging the user out.
 def authenticate_user(user, authenticator, remember=False):
     # ``remember`` is ignored. Remember-me cookies authenticate with no
     # password once SECRET_KEY is known, and this deployment's session
@@ -194,13 +209,14 @@ def authenticate_user(user, authenticator, remember=False):
     # open for a long time.
     current_app.session_interface.regenerate(session)
     session['session_version'] = user.session_version or 0
+    if authenticator in ('LOCAL', 'LDAP'):
+        session['authentication_type'] = authenticator
     session.permanent = True
     session.modified = True
     signin_history(user.username, authenticator, True)
     if Setting().get('otp_force') and Setting().get('otp_field_enabled') and not user.otp_secret \
             and session['authentication_type'] not in ['OAuth']:
-        user.update_profile(enable_otp=True)
-        record_two_factor_change(user.username, True)
+        user.begin_otp_enrollment()
         user_id = current_user.id
         prepare_welcome_user(user_id)
         return redirect(url_for('index.welcome'))

@@ -974,7 +974,8 @@ paths:
         Administrators may create keys with any role. Operators may create
         User or Operator keys, but cannot create Administrator keys. Ordinary
         Users may create only User keys for domains they can access and cannot
-        associate accounts.
+        associate accounts. Role names must match the stored role spelling
+        exactly.
       operationId: api_generate_apikey
       tags:
         - apikey
@@ -1051,6 +1052,9 @@ paths:
       security:
         - basicAuth: []
       summary: 'Delete the ApiKey with apikey_id'
+      description: |
+        Deletes an API key. Only an Administrator may delete a key that
+        currently has the Administrator role.
       operationId: api_delete_apikey
       tags:
         - apikey
@@ -1058,7 +1062,7 @@ paths:
         '204':
           description: 'OK, key was deleted'
         '401':
-          description: 'Unauthorized'
+          description: 'Missing or invalid credentials, or a non-Administrator attempted to delete an Administrator key'
           schema:
             $ref: '#/definitions/Error'
         '403':
@@ -1080,7 +1084,9 @@ paths:
         The ApiKey at apikey_id can be changed in multiple ways:
          * Role, description, accounts and domains can be updated
          * Only an Administrator can create or grant the Administrator role
+         * Only an Administrator can modify a key that currently has the Administrator role
          * An Operator can grant the User or Operator role
+         * Role names must match the stored role spelling exactly
          * Domains will be updated only if user has access to them
          * Accounts can be updated only by a privileged user
          * With a User role, an ApiKey needs at least one account or one domain
@@ -1180,7 +1186,7 @@ paths:
                 description: Email address if user (must be unique)
               otp_secret:
                 type: string
-                description: OTP secret
+                description: OTP secret (base32; new values must decode to at least 112 bits)
               confirmed:
                 type: boolean
                 description: Confirmed status. Legacy integer and string values 0 and 1 are accepted.
@@ -1255,6 +1261,7 @@ paths:
       security:
         - basicAuth: []
       summary: Modify a specific User on the server with supplied parameters
+      description: When users modify their own account, password and plain_text_password require credentials authenticated by the local database for the same request. LDAP-authenticated users cannot create or change a local password through this endpoint.
       operationId: api_update_user
       tags:
         - user
@@ -1284,7 +1291,7 @@ paths:
                 description: Email address if user (must be unique)
               otp_secret:
                 type: string
-                description: OTP secret
+                description: OTP secret (base32; new values must decode to at least 112 bits)
               confirmed:
                 type: boolean
                 description: Confirmed status. Legacy integer and string values 0 and 1 are accepted.
@@ -2067,6 +2074,10 @@ definitions:
         type: string
         description: OTP secret
         readOnly: false
+      otp_secret_is_legacy:
+        type: boolean
+        description: Whether the enrolled TOTP secret is below the current recommended bit length
+        readOnly: true
       confirmed:
         type: boolean
         description: The confirmed status
@@ -2106,6 +2117,10 @@ definitions:
         type: string
         description: OTP secret
         readOnly: false
+      otp_secret_is_legacy:
+        type: boolean
+        description: Whether the enrolled TOTP secret is below the current recommended bit length
+        readOnly: true
       confirmed:
         type: boolean
         description: The confirmed status
