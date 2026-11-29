@@ -25,6 +25,7 @@ from ..decorators import (
     history_access_required,
     operator_role_required,
 )
+from ..lib.apikey_authorization import apikey_administration_error, is_exact_role_name
 from ..lib.blank_password import stored_password_is_blank
 from ..lib.errors import ApiKeyCreateFail
 from ..lib.history import get_records, normalize_history_detail, normalize_rrset
@@ -47,7 +48,7 @@ from ..models.server import Server
 from ..models.setting import Setting
 from ..models.system_history import SystemHistory
 from ..models.user import User
-from .auth_session import record_user_event
+from .auth_session import browser_session_authenticated, record_user_event
 
 apikey_plain_schema = ApiPlainKeySchema(many=True)
 
@@ -303,10 +304,20 @@ def edit_user(user_username=None):
         user = None
         create = True
 
+    self_password_locked = (
+        not create
+        and user.id == current_user.id
+        and not (
+            browser_session_authenticated()
+            and session.get('authentication_type') == 'LOCAL'
+        )
+    )
+
     if request.method == 'GET':
         return render_template('admin/user/edit.html',
                                user=user,
-                               create=create)
+                               create=create,
+                               self_password_locked=self_password_locked)
 
     elif request.method == 'POST':
         fdata = request.form
@@ -314,15 +325,22 @@ def edit_user(user_username=None):
         if create:
             user_username = fdata.get('username', '').strip()
 
+        password = fdata.get('password', '')
+        if self_password_locked and password:
+            current_app.logger.warning(
+                f'Rejected local password change for externally authenticated user {current_user.username} via admin user editor'
+                )
+            abort(403)
+
         user = User(username=user_username,
-                    plain_text_password=fdata.get('password', ''),
+                    plain_text_password=password,
                     firstname=fdata.get('firstname', '').strip(),
                     lastname=fdata.get('lastname', '').strip(),
                     email=fdata.get('email', '').strip(),
                     reload_info=False)
 
         if create:
-            if not fdata.get('password', ''):
+            if not password:
                 return render_template('admin/user/edit.html',
                                        user=user,
                                        create=create,
@@ -347,7 +365,8 @@ def edit_user(user_username=None):
         return render_template('admin/user/edit.html',
                                user=user,
                                create=create,
-                               error=result['msg'])
+                               error=result['msg'],
+                               self_password_locked=self_password_locked)
 
 
 @admin_bp.route('/key/edit/<key_id>', methods=['GET', 'POST'])
@@ -358,6 +377,9 @@ def edit_key(key_id=None):
     domains = Domain.query.all()
     accounts = Account.query.all()
     roles = Role.query.all()
+    is_administrator = current_user.role.name == 'Administrator'
+    if not is_administrator:
+        roles = [role for role in roles if role.name != 'Administrator']
     apikey = None
     create = True
     plain_key = None
@@ -380,7 +402,17 @@ def edit_key(key_id=None):
     if request.method == 'POST':
         fdata = request.form
         description = fdata['description']
-        role = fdata.getlist('key_role')[0]
+        role_values = fdata.getlist('key_role')
+        if len(role_values) != 1 or not is_exact_role_name(role_values[0]):
+            abort(400)
+        role = role_values[0]
+        authorization_error = apikey_administration_error(
+            current_user,
+            apikey=apikey,
+            requested_role_name=role,
+            create=create)
+        if authorization_error:
+            abort(403)
         domain_list = fdata.getlist('key_multi_domain')
         account_list = fdata.getlist('key_multi_account')
 
@@ -447,14 +479,32 @@ def manage_keys():
             current_app.logger.exception('Error: ')
             abort(500)
 
-        return render_template('admin/key/manage.html',
-                               keys=apikeys)
+        return render_template(
+            'admin/key/manage.html',
+            keys=apikeys,
+            can_manage_admin_keys=current_user.role.name == 'Administrator')
 
     elif request.method == 'POST':
         jdata = request.json
         if jdata['action'] == 'delete_key':
 
             apikey = db.session.get(ApiKey, jdata['data'])
+            if apikey is None:
+                return make_response(
+                    jsonify({
+                        'status': 'error',
+                        'msg': 'Key does not exist.'
+                    }), 404)
+
+            authorization_error = apikey_administration_error(
+                current_user, apikey=apikey)
+            if authorization_error:
+                return make_response(
+                    jsonify({
+                        'status': 'error',
+                        'msg': authorization_error
+                    }), 403)
+
             try:
                 history_apikey_id = apikey.id
                 history_apikey_role = apikey.role.name
@@ -536,7 +586,7 @@ def manage_user():
                                 'msg': rejected,
                             }), 400)
                 user = User(username=data)
-                result = user.update_profile(enable_otp=False)
+                result = user.disable_otp()
                 if result:
                     from .auth_session import record_two_factor_change
                     record_two_factor_change(
