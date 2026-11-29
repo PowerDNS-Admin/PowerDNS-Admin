@@ -19,6 +19,7 @@ from .ptr import ptr_bp
 from .saml import saml_bp
 from .swagger import swagger_bp
 from .user import user_bp
+from .zone_import import zone_import_bp
 
 
 def init_app(app):
@@ -65,6 +66,7 @@ def init_app(app):
     app.register_blueprint(user_bp)
     app.register_blueprint(dashboard_bp)
     app.register_blueprint(domain_bp)
+    app.register_blueprint(zone_import_bp)
     app.register_blueprint(ptr_bp)
     app.register_blueprint(admin_bp)
     app.register_blueprint(api_bp)
