@@ -10,7 +10,7 @@ from powerdnsadmin.models.domain import Domain
 from powerdnsadmin.models.domain_user import DomainUser
 from powerdnsadmin.models.setting import Setting
 from powerdnsadmin.models.user import User
-from powerdnsadmin.services.zone_import import parse_zone_file
+from powerdnsadmin.services.zone_import import MAX_ZONE_FILE_BYTES, parse_zone_file
 
 ZONE = 'pda-import-test.example'
 ZONE_TEXT = f"""$ORIGIN {ZONE}.
@@ -75,8 +75,17 @@ def test_zone_import_preview_then_create(initial_data, app, client, test_admin_u
         assert blocked.status_code == 400
         assert b'already exists as a record in a parent zone' in blocked.data
 
+        oversized = client.post('/zone-file-import/', data={
+            **data, 'domain_override': 'on', 'zone_text': ZONE_TEXT + ';' + 'x' * MAX_ZONE_FILE_BYTES,
+        })
+        assert oversized.status_code == 400
+        assert b'128 KiB or smaller' in oversized.data
+
+        zone_file = ZONE_TEXT + ('; padding ' + 'x' * 68 + '\n') * 1640
+        assert len(zone_file.encode()) <= MAX_ZONE_FILE_BYTES
+        assert len(zone_file.replace('\n', '\r\n').encode()) > MAX_ZONE_FILE_BYTES
         preview = client.post('/zone-file-import/', data={
-            **data, 'domain_override': 'on', 'zone_file': (BytesIO(ZONE_TEXT.replace('\n', '\r\n').encode()), 'zone.db'),
+            **data, 'domain_override': 'on', 'zone_file': (BytesIO(zone_file.encode()), 'zone.db'),
         })
         assert preview.status_code == 200
         assert b'Import preview' in preview.data
@@ -87,6 +96,7 @@ def test_zone_import_preview_then_create(initial_data, app, client, test_admin_u
         confirmed = dict(form.form_values())
         assert confirmed['domain_override'] == 'on'
         confirmed['import_action'] = 'create'
+        confirmed['zone_text'] = confirmed['zone_text'].replace('\n', '\r\n')
         changed = client.post('/zone-file-import/', data={
             **confirmed, 'zone_text': confirmed['zone_text'].replace('192.0.2.80', '192.0.2.90'),
         })

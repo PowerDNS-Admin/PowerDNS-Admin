@@ -34,13 +34,19 @@ def _read_zone_file():
     pasted = request.form.get('zone_text', '')
     if upload and pasted.strip():
         raise ValueError('Upload a file or paste zone text.')
-    data = upload.stream.read(MAX_ZONE_FILE_BYTES + 1) if upload else pasted.encode('utf-8')
-    if len(data) > MAX_ZONE_FILE_BYTES:
+    if upload:
+        data = upload.stream.read(MAX_ZONE_FILE_BYTES + 1)
+        if len(data) > MAX_ZONE_FILE_BYTES:
+            raise ValueError('Zone files must be 128 KiB or smaller.')
+        text = data.decode('utf-8-sig')
+    else:
+        text = pasted.removeprefix('\ufeff')
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    if len(text.encode('utf-8')) > MAX_ZONE_FILE_BYTES:
         raise ValueError('Zone files must be 128 KiB or smaller.')
-    text = data.decode('utf-8-sig')
     if not text.strip():
         raise ValueError('Upload or paste a BIND zone file.')
-    return text.replace('\r\n', '\n').replace('\r', '\n')
+    return text
 
 
 def _create_payload(form, accounts, elevated, catalogs, domain, settings, text):
