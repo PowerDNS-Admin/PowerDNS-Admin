@@ -572,7 +572,7 @@ def manage_user():
                                 'msg': rejected,
                             }), 400)
                 user = User(username=data)
-                result = user.update_profile(enable_otp=False)
+                result = user.disable_otp()
                 if result:
                     from .auth_session import record_two_factor_change
                     record_two_factor_change(

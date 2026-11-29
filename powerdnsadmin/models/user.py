@@ -77,6 +77,22 @@ def _reraise_auth_limit(exc):
         raise exc
 
 
+def _totp_matching_timecode(secret, token):
+    """Return the accepted TOTP timecode for a secret, or ``None``."""
+    try:
+        totp = LegacyTOTP(secret)
+    except (TypeError, ValueError):
+        return None
+    current_timecode = int(time.time()) // totp.interval
+
+    for offset in (0, -1, 1):
+        candidate_timecode = current_timecode + offset
+        candidate = totp.at(candidate_timecode * totp.interval)
+        if pyotp.utils.strings_equal(str(token), candidate):
+            return candidate_timecode
+    return None
+
+
 class Anonymous(AnonymousUserMixin):
     def __init__(self):
         self.username = 'Anonymous'
@@ -90,6 +106,7 @@ class User(db.Model):
     lastname = db.Column(db.String(64))
     email = db.Column(db.String(128))
     otp_secret = db.Column(db.String(OTP_SECRET_MAX_LENGTH))
+    otp_pending_secret = db.Column(db.String(OTP_SECRET_MAX_LENGTH))
     otp_last_used = db.Column(db.BigInteger)
     otp_failed_attempts = db.Column(
         db.Integer, nullable=False, default=0, server_default='0')
@@ -113,6 +130,7 @@ class User(db.Model):
                  role_id=None,
                  email=None,
                  otp_secret=None,
+                 otp_pending_secret=None,
                  otp_last_used=None,
                  confirmed=False,
                  reload_info=True):
@@ -125,6 +143,7 @@ class User(db.Model):
         self.role_id = role_id
         self.email = email
         self.otp_secret = otp_secret
+        self.otp_pending_secret = otp_pending_secret
         self.otp_last_used = otp_last_used
         self.confirmed = confirmed
 
@@ -140,6 +159,7 @@ class User(db.Model):
                 self.email = user_info.email
                 self.role_id = user_info.role_id
                 self.otp_secret = user_info.otp_secret
+                self.otp_pending_secret = user_info.otp_pending_secret
                 self.otp_last_used = user_info.otp_last_used
                 self.confirmed = user_info.confirmed
                 self.session_version = user_info.session_version
@@ -174,24 +194,18 @@ class User(db.Model):
     def __repr__(self):
         return '<User {0}>'.format(self.username)
 
-    def get_totp_uri(self):
+    def _totp_uri(self, secret):
         return "otpauth://totp/{0}:{1}?secret={2}&issuer=PowerDNS-Admin".format(
-            Setting().get('site_name'), self.username, self.otp_secret)
+            Setting().get('site_name'), self.username, secret)
+
+    def get_totp_uri(self):
+        return self._totp_uri(self.otp_secret)
+
+    def get_pending_totp_uri(self):
+        return self._totp_uri(self.otp_pending_secret)
 
     def verify_totp(self, token):
-        try:
-            totp = LegacyTOTP(self.otp_secret)
-        except ValueError:
-            return False
-        current_timecode = int(time.time()) // totp.interval
-
-        matched_timecode = None
-        for offset in (0, -1, 1):
-            candidate_timecode = current_timecode + offset
-            candidate = totp.at(candidate_timecode * totp.interval)
-            if pyotp.utils.strings_equal(str(token), candidate):
-                matched_timecode = candidate_timecode
-                break
+        matched_timecode = _totp_matching_timecode(self.otp_secret, token)
 
         if self.id is None or matched_timecode is None:
             return False
@@ -208,12 +222,129 @@ class User(db.Model):
         return claimed == 1
 
     def otp_secret_pending_confirmation(self):
-        """A secret exists and no authentication code has been accepted yet.
+        """A generated secret is waiting for the user to confirm it.
 
-        The secret and its QR code are shown only during this enrollment
-        window. Replacing an enrolled secret still requires a current code.
+        Only this pending secret may be rendered as a QR code or manual key.
+        A populated ``otp_secret`` is active regardless of whether a login has
+        consumed a code yet, so it must never be disclosed as enrollment data.
         """
-        return bool(self.otp_secret) and self.otp_last_used is None
+        return bool(self.otp_pending_secret) and not bool(self.otp_secret)
+
+    def begin_otp_enrollment(self):
+        """Create or return the inactive secret awaiting confirmation.
+
+        The active secret is deliberately left empty while enrollment is
+        pending. Concurrent first-click requests converge on whichever secret
+        was committed first instead of overwriting one another.
+        """
+        for _attempt in range(2):
+            user = User.query.filter(User.username == self.username).first()
+            if user is None:
+                return None
+            db.session.refresh(user)
+            if user.otp_secret:
+                return None
+            if user.otp_pending_secret:
+                self.otp_pending_secret = user.otp_pending_secret
+                return user.otp_pending_secret
+
+            secret = pyotp.random_base32()
+            claimed = User.query.filter(
+                User.id == user.id,
+                db.or_(User.otp_pending_secret.is_(None),
+                       User.otp_pending_secret == ''),
+                db.or_(User.otp_secret.is_(None), User.otp_secret == ''),
+            ).update(
+                {User.otp_pending_secret: secret},
+                synchronize_session=False,
+            )
+            try:
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                return None
+            if claimed == 1:
+                self.otp_pending_secret = secret
+                return secret
+        return None
+
+    def confirm_otp_enrollment(self, token):
+        """Promote the pending secret after a code generated from it matches.
+
+        The conditional write makes the state transition atomic: cancellation,
+        administrative provisioning, or another enrollment change after the
+        code was checked prevents the stale pending secret from replacing the
+        current account state. The confirming timecode becomes ``otp_last_used``
+        so the same code cannot be replayed as the first sign-in code.
+        """
+        user = User.query.filter(User.username == self.username).first()
+        if user is None:
+            return False
+        db.session.refresh(user)
+        if user.otp_secret or not user.otp_pending_secret:
+            return False
+
+        pending_secret = user.otp_pending_secret
+        matched_timecode = _totp_matching_timecode(pending_secret, token)
+        if matched_timecode is None:
+            return False
+
+        claimed = User.query.filter(
+            User.id == user.id,
+            User.otp_pending_secret == pending_secret,
+            db.or_(User.otp_secret.is_(None), User.otp_secret == ''),
+        ).update(
+            {
+                User.otp_secret: pending_secret,
+                User.otp_pending_secret: None,
+                User.otp_last_used: matched_timecode,
+            },
+            synchronize_session=False,
+        )
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            return False
+        if claimed != 1:
+            return False
+
+        self.otp_secret = pending_secret
+        self.otp_pending_secret = None
+        self.otp_last_used = matched_timecode
+        return True
+
+    def cancel_otp_enrollment(self):
+        """Discard an inactive pending secret without touching active MFA."""
+        user = User.query.filter(User.username == self.username).first()
+        if user is None:
+            return False
+        user.otp_pending_secret = None
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            return False
+        self.otp_pending_secret = None
+        return True
+
+    def disable_otp(self):
+        """Remove active MFA and any incomplete enrollment for this user."""
+        user = User.query.filter(User.username == self.username).first()
+        if user is None:
+            return False
+        user.otp_secret = ''
+        user.otp_pending_secret = None
+        user.otp_last_used = None
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            return False
+        self.otp_secret = ''
+        self.otp_pending_secret = None
+        self.otp_last_used = None
+        return True
 
     @property
     def otp_secret_is_legacy(self):
@@ -812,12 +943,14 @@ class User(db.Model):
                     user.confirmed = 0
 
         if enable_otp is not None:
-            user.otp_secret = ""
-            user.otp_last_used = None
-
-        if enable_otp == True:
-            # generate the opt secret key
-            user.otp_secret = pyotp.random_base32()
+            if enable_otp:
+                if not user.otp_secret and not user.otp_pending_secret:
+                    # Generate an inactive secret for verified enrollment.
+                    user.otp_pending_secret = pyotp.random_base32()
+            else:
+                user.otp_secret = ''
+                user.otp_pending_secret = None
+                user.otp_last_used = None
 
         try:
             db.session.add(user)
@@ -934,12 +1067,18 @@ class User(db.Model):
             accounts.append(q[1])
         return accounts
 
-    def get_qrcode_value(self):
-        img = qrc.make(self.get_totp_uri(),
+    def _qrcode_value(self, totp_uri):
+        img = qrc.make(totp_uri,
                     image_factory=qrc_svg.SvgPathImage)
         stream = BytesIO()
         img.save(stream)
         return stream.getvalue()
+
+    def get_qrcode_value(self):
+        return self._qrcode_value(self.get_totp_uri())
+
+    def get_pending_qrcode_value(self):
+        return self._qrcode_value(self.get_pending_totp_uri())
 
 
     def read_entitlements(self, key):

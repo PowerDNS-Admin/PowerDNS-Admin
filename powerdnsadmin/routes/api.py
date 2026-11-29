@@ -933,6 +933,7 @@ def api_update_user(user_id):
                 'Rejecting a two-factor secret below the enrollment policy')
             abort(400)
         user.otp_secret = otp_secret
+        user.otp_pending_secret = None
         user.otp_last_used = None
     if confirmed is not None:
         user.confirmed = confirmed

@@ -194,8 +194,8 @@ def prepare_welcome_user(user_id):
 
 
 # Handle user login, write history and, if set, handle showing the register_otp QR code.
-# if Setting for OTP on first login is enabled, and OTP field is also enabled,
-# but user isn't using it yet, enable OTP, get QR code and display it, logging the user out.
+# If OTP on first login is enabled, and OTP field is also enabled,
+# but user isn't using it yet, start verified enrollment, get the QR code and display it, logging the user out.
 def authenticate_user(user, authenticator, remember=False):
     # ``remember`` is ignored. Remember-me cookies authenticate with no
     # password once SECRET_KEY is known, and this deployment's session
@@ -216,8 +216,7 @@ def authenticate_user(user, authenticator, remember=False):
     signin_history(user.username, authenticator, True)
     if Setting().get('otp_force') and Setting().get('otp_field_enabled') and not user.otp_secret \
             and session['authentication_type'] not in ['OAuth']:
-        user.update_profile(enable_otp=True)
-        record_two_factor_change(user.username, True)
+        user.begin_otp_enrollment()
         user_id = current_user.id
         prepare_welcome_user(user_id)
         return redirect(url_for('index.welcome'))

@@ -18,7 +18,8 @@ from ..lib import utils
 from ..lib.password_login import (
     password_login_blocked, otp_failure_state, otp_failures_blocked,
     otp_lock_message, register_otp_failure, clear_otp_failures,
-    OTP_FAILURE_LIMIT, OTP_FAILURE_MESSAGE)
+    otp_enrollment_confirmation_blocked, OTP_FAILURE_LIMIT,
+    OTP_FAILURE_MESSAGE)
 from ..lib.auth_throttle import (
     THROTTLE_MESSAGE, AuthenticationThrottled, ThrottleStoreUnavailable,
     active_retry_after,
@@ -580,9 +581,7 @@ def register():
                     if Setting().get('verify_user_email'):
                         send_account_verification(email)
                     if Setting().get('otp_force') and Setting().get('otp_field_enabled'):
-                        user.update_profile(enable_otp=True)
-                        record_two_factor_change(
-                            user.username, True, created_by=user.username)
+                        user.begin_otp_enrollment()
                         prepare_welcome_user(user.id)
                         return redirect(url_for('index.welcome'))
                     else:
@@ -606,21 +605,31 @@ def welcome():
         return redirect(url_for('index.index'))
 
     user = User(id=session['welcome_user_id'])
-    encoded_img_data = base64.b64encode(user.get_qrcode_value())
+    if not user.username:
+        session.pop('welcome_user_id', None)
+        return redirect(url_for('index.index'))
+    if not user.otp_pending_secret:
+        if user.otp_secret:
+            session.pop('welcome_user_id', None)
+            return redirect(url_for('index.index'))
+        user.begin_otp_enrollment()
+    if not user.otp_pending_secret:
+        session.pop('welcome_user_id', None)
+        return redirect(url_for('index.index'))
+
+    encoded_img_data = base64.b64encode(user.get_pending_qrcode_value())
 
     if request.method == 'GET':
         return render_template('register_otp.html', qrcode_image=encoded_img_data.decode(), user=user)
     elif request.method == 'POST':
         otp_token = request.form.get('otptoken', '')
-        if otp_token and otp_token.isdigit():
-            good_token = user.verify_totp(otp_token)
-            if not good_token:
-                return render_template('register_otp.html', qrcode_image=encoded_img_data.decode(), user=user,
-                                       error="Invalid token")
-        else:
+        rejected = otp_enrollment_confirmation_blocked(user, otp_token)
+        if rejected:
             return render_template('register_otp.html', qrcode_image=encoded_img_data.decode(), user=user,
-                                   error="Token required")
-        session.pop('welcome_user_id')
+                                   error=rejected)
+        record_two_factor_change(
+            user.username, True, created_by=user.username)
+        session.pop('welcome_user_id', None)
         return redirect(url_for('index.index'))
 
 

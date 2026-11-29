@@ -8,7 +8,8 @@ from flask_login import current_user, login_required, login_manager
 from ..models.user import User, Anonymous
 from ..models.setting import Setting
 from ..lib.avatar import avatar_initials, initials_avatar_svg
-from ..lib.password_login import otp_confirmation_blocked
+from ..lib.password_login import (
+    otp_confirmation_blocked, otp_enrollment_confirmation_blocked)
 from .auth_session import browser_session_authenticated
 from .index import password_policy_check
 
@@ -66,36 +67,90 @@ def profile():
             data = jdata['data']
             if jdata['action'] == 'enable_otp':
                 if session.get('authentication_type') in ['LOCAL', 'LDAP']:
-                    enable_otp = data['enable_otp']
+                    enable_otp = data.get('enable_otp') is True
+                    otp_token = data.get('otp_token')
+                    user = User(username=current_user.username)
+
+                    if enable_otp:
+                        if user.otp_secret:
+                            return make_response(
+                                jsonify({
+                                    'status': 'error',
+                                    'msg': 'Two-factor authentication is already enabled.',
+                                }), 400)
+                        if 'otp_token' in data:
+                            if not user.otp_pending_secret:
+                                return make_response(
+                                    jsonify({
+                                        'status': 'error',
+                                        'msg': 'No two-factor authentication enrollment is pending.',
+                                    }), 400)
+                            rejected = otp_enrollment_confirmation_blocked(
+                                user, otp_token)
+                            if rejected:
+                                return make_response(
+                                    jsonify({
+                                        'status': 'error',
+                                        'msg': rejected,
+                                    }), 400)
+                            from .auth_session import record_two_factor_change
+                            record_two_factor_change(
+                                current_user.username, True)
+                            return make_response(
+                                jsonify({
+                                    'status': 'ok',
+                                    'enabled': True,
+                                    'msg': 'Two-factor authentication has been enabled.',
+                                }), 200)
+
+                        pending_secret = user.begin_otp_enrollment()
+                        if not pending_secret:
+                            return make_response(
+                                jsonify({
+                                    'status': 'error',
+                                    'msg': 'Could not start two-factor authentication enrollment.',
+                                }), 500)
+                        return make_response(
+                            jsonify({
+                                'status': 'pending',
+                                'enabled': False,
+                                'otp_secret': pending_secret,
+                                'msg': 'Scan the secret, then enter the generated authentication code.',
+                            }), 200)
+
                     # A password or a stolen session cannot turn off or
                     # replace a secret that is already enrolled.
-                    if current_user.otp_secret:
-                        rejected = otp_confirmation_blocked(
-                            current_user, data.get('otp_token'))
+                    if user.otp_secret:
+                        rejected = otp_confirmation_blocked(user, otp_token)
                         if rejected:
                             return make_response(
                                 jsonify({
                                     'status': 'error',
                                     'msg': rejected,
                                 }), 400)
-                    user = User(username=current_user.username)
-                    if not user.update_profile(enable_otp=enable_otp):
-                        return make_response(
-                            jsonify({
-                                'status': 'error',
-                                'msg': 'Could not change two-factor authentication.',
-                            }), 500)
-                    if enable_otp:
+                        if not user.disable_otp():
+                            return make_response(
+                                jsonify({
+                                    'status': 'error',
+                                    'msg': 'Could not disable two-factor authentication.',
+                                }), 500)
                         from .auth_session import record_two_factor_change
                         record_two_factor_change(
-                            current_user.username, True)
+                            current_user.username, False)
+                        message = 'Two-factor authentication has been disabled.'
+                    else:
+                        if not user.cancel_otp_enrollment():
+                            return make_response(
+                                jsonify({
+                                    'status': 'error',
+                                    'msg': 'Could not cancel two-factor authentication enrollment.',
+                                }), 500)
+                        message = 'Two-factor authentication enrollment has been cancelled.'
                     return make_response(
                         jsonify({
-                            'status':
-                            'ok',
-                            'msg':
-                            'Change OTP Authentication successfully. Status: {0}'
-                            .format(enable_otp)
+                            'status': 'ok',
+                            'enabled': False,
+                            'msg': message,
                         }), 200)
                 else:
                     return make_response(
@@ -137,7 +192,7 @@ def qrcode():
     if not current_user.otp_secret_pending_confirmation():
         abort(404)
 
-    return current_user.get_qrcode_value(), 200, {
+    return current_user.get_pending_qrcode_value(), 200, {
         'Content-Type': 'image/svg+xml',
         'Cache-Control': 'no-cache, no-store, must-revalidate',
         'Pragma': 'no-cache',

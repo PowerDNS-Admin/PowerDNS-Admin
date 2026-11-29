@@ -79,6 +79,7 @@ def set_otp(app, username, secret):
     with app.app_context():
         account = User.query.filter_by(username=username).one()
         account.otp_secret = secret
+        account.otp_pending_secret = None
         account.otp_last_used = None
         account.otp_failed_attempts = 0
         account.otp_locked_until = None
@@ -798,21 +799,17 @@ def test_enrolled_mfa_secret_is_not_disclosed_to_the_session(
     secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     try:
-        with app.app_context():
-            account = User.query.filter_by(username=test_admin_user).one()
-            account.otp_last_used = 1
-            db.session.commit()
-
         confirmed = client.get('/user/profile')
         assert confirmed.status_code == 200
         assert secret.encode() not in confirmed.data
-        assert b'Your secret key is' not in confirmed.data
         hidden = client.get('/user/qrcode')
         assert hidden.status_code == 404
         assert secret.encode() not in hidden.data
 
         with app.app_context():
             account = User.query.filter_by(username=test_admin_user).one()
+            account.otp_secret = ''
+            account.otp_pending_secret = secret
             account.otp_last_used = None
             db.session.commit()
 
