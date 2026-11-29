@@ -26,11 +26,13 @@ def deletion_zone(app, initial_data):
 
 def authenticate(app, client, username):
     with app.app_context():
-        user_id = User.query.filter_by(username=username).one().id
+        user = User.query.filter_by(username=username).one()
+        user_id = user.id
+        session_version = user.session_version or 0
     with client.session_transaction() as session:
         session['_user_id'] = str(user_id)
         session['_fresh'] = True
-        session['session_version'] = 0
+        session['session_version'] = session_version
 
 
 def deletion_form(client, dashboard='/dashboard/'):

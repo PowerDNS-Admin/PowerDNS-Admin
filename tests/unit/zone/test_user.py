@@ -175,7 +175,7 @@ class TestUnitApiZoneUser(object):
 
     def _enable_mfa(self, accepted_code='123456'):
         account = self.mock_user.return_value
-        account.otp_secret = 'JBSWY3DPEHPK3PXP'
+        account.otp_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
         account.verify_totp.side_effect = lambda token: token == accepted_code
 
     def test_zone_list_accepts_mfa_only_with_the_current_code(

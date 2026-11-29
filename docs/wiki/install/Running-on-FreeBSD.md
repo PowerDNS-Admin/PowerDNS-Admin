@@ -1,4 +1,4 @@
-On [FreeBSD](https://www.freebsd.org/), most software is installed using `pkg`. You can always build from source with the Ports system. This method uses as many binary ports as possible, and builds some python packages from source. It installs all the required runtimes in the global system (e.g., python, node, yarn) and then builds a virtual python environment in `/opt/python`. Likewise, it installs powerdns-admin in `/opt/powerdns-admin`.
+On [FreeBSD](https://www.freebsd.org/), most software is installed using `pkg`. You can always build from source with the Ports system. This method uses as many binary ports as possible, and builds some python packages from source. It installs the required runtimes in the global system (e.g., python and node) and then builds a virtual python environment in `/opt/python`. Likewise, it installs powerdns-admin in `/opt/powerdns-admin`.
 
 ### Build an area to host files
 
@@ -6,12 +6,15 @@ On [FreeBSD](https://www.freebsd.org/), most software is installed using `pkg`. 
 mkdir -p /opt/python
 ```
 
-### Install prerequisite runtimes: python, node, yarn
+### Install prerequisite runtimes: python and node
 
 ```bash
-sudo pkg install git python3 curl node12 yarn-node12
+sudo pkg install git python3 curl node24 corepack
 sudo pkg install libxml2 libxslt pkgconf py37-xmlsec py37-cffi py37-ldap
+sudo corepack enable
 ```
+
+The project pins Yarn 4 in `package.json`; Corepack selects that version automatically when `yarn` runs in the checkout.
 
 ## Check Out Source Code
 _**Note:**_ Please adjust `/opt/powerdns-admin` to your local web application directory
@@ -86,7 +89,8 @@ flask db upgrade
 ### Build web assets
 
 ```bash
-yarn install --pure-lockfile
+yarn install --immutable --inline-builds
+ln -s ../../node_modules powerdnsadmin/static/node_modules
 flask assets build
 ```
 

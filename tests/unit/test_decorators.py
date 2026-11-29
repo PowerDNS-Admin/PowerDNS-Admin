@@ -676,7 +676,7 @@ def test_basic_auth_rejects_local_password_when_local_login_is_disabled(
 
 def test_basic_auth_requires_otp_header_when_the_account_has_mfa(
         flask_app, fake_user):
-    fake_user.otp_secret = 'JBSWY3DPEHPK3PXP'
+    fake_user.otp_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     fake_user.accept_otp = '123456'
     wrapped = decorators.api_basic_auth(lambda: g.basic_auth_user)
 
