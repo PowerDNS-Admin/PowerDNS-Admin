@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2026.11.3] - 2026-11-29
+
 ### Security
 
 -   Two-factor enrollment no longer becomes active when the QR code is
@@ -600,7 +602,8 @@
 -   New API keys are no longer written to the application log in bcrypt-hashed form at creation time.
 -   The profile-image endpoint no longer serves an uploaded image with an undefined content-type when its signature isn't recognized; unrecognized uploads now get an explicit `application/octet-stream` fallback instead of a browser-sniffable one.
 
-[Unreleased]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v2026.11.1...dev
+[Unreleased]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v2026.11.3...dev
+[2026.11.3]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v2026.11.1...2026.11.3
 [2026.11.1]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v2026.11.0...v2026.11.1
 [2026.11.0]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v2026.08.1...v2026.11.0
 [2026.08.1]: https://github.com/PowerDNS-Admin/PowerDNS-Admin/compare/v0.6.1...v2026.08.1
