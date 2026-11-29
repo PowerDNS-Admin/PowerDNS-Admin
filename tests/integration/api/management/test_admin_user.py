@@ -1,5 +1,7 @@
 import json
 
+from powerdnsadmin.models.user import User
+
 from . import IntegrationApiManagement
 
 
@@ -140,7 +142,7 @@ class TestIntegrationApiManagementAdminUser(IntegrationApiManagement):
         data = res.get_json(force=True)
         assert res.status_code == 201
         assert isinstance(data, dict)
-        assert len(data) == 6
+        assert len(data) == 7
         assert data.get('id', None)
 
         # Check user
@@ -240,7 +242,7 @@ class TestIntegrationApiManagementAdminUser(IntegrationApiManagement):
         data = res.get_json(force=True)
         assert res.status_code == 201
         assert isinstance(data, dict)
-        assert len(data) == 6
+        assert len(data) == 7
         assert data.get('id', None)
 
         # Check user
@@ -366,3 +368,112 @@ class TestIntegrationApiManagementAdminUser(IntegrationApiManagement):
             content_type="application/json",
         )
         assert res.status_code == 404
+
+    def test_update_user_plain_text_password_guard(
+            self, app, client, initial_data,                    # noqa: F811
+            user1_data, basic_auth_admin_headers, monkeypatch):  # noqa: F811
+        user1name = user1_data["username"]
+        self.client = client
+        self.basic_auth_admin_headers = basic_auth_admin_headers
+
+        res = client.post(
+            "/api/v1/pdnsadmin/users",
+            headers=basic_auth_admin_headers,
+            data=json.dumps(user1_data),
+            content_type="application/json",
+        )
+        assert res.status_code == 201
+        user1_id = res.get_json(force=True)["id"]
+
+        seen_plain_text_passwords = []
+        original_update = User.update_local_user
+
+        def record_update(user_self):
+            seen_plain_text_passwords.append((
+                hasattr(user_self, "plain_text_password"),
+                getattr(user_self, "plain_text_password", None),
+            ))
+            return original_update(user_self)
+
+        monkeypatch.setattr(User, "update_local_user", record_update)
+
+        try:
+            with app.app_context():
+                stored = User.query.filter_by(username=user1name).one()
+                original_hash = stored.password
+                original_version = stored.session_version
+
+            for payload, expected_seen in [
+                ({"username": user1name, "firstname": "Updated"}, (False, None)),
+                ({"username": user1name, "plain_text_password": None}, (False, None)),
+                ({"username": user1name, "plain_text_password": ""}, (True, None)),
+            ]:
+                res = client.put(
+                    "/api/v1/pdnsadmin/users/{}".format(user1_id),
+                    data=json.dumps(payload),
+                    headers=basic_auth_admin_headers,
+                    content_type="application/json",
+                )
+                assert res.status_code == 204
+                assert seen_plain_text_passwords[-1] == expected_seen
+                with app.app_context():
+                    stored = User.query.filter_by(username=user1name).one()
+                    assert stored.password == original_hash
+                    assert stored.session_version == original_version
+                    verifier = User(
+                        username=user1name,
+                        plain_text_password=user1_data["plain_text_password"],
+                        reload_info=False,
+                    )
+                    assert verifier.check_password(stored.password)
+
+            with app.app_context():
+                stored = User.query.filter_by(username=user1name).one()
+                stored.plain_text_password = "StaleInSessionPassword!"
+                res = client.put(
+                    "/api/v1/pdnsadmin/users/{}".format(user1_id),
+                    data=json.dumps({
+                        "username": user1name,
+                        "firstname": "StaleCheck",
+                    }),
+                    headers=basic_auth_admin_headers,
+                    content_type="application/json",
+                )
+                assert res.status_code == 204
+                assert seen_plain_text_passwords[-1] == (True, None)
+                assert stored.password == original_hash
+                assert stored.session_version == original_version
+
+            new_password = "UpdatedPassword123!"
+            res = client.put(
+                "/api/v1/pdnsadmin/users/{}".format(user1_id),
+                data=json.dumps({
+                    "username": user1name,
+                    "plain_text_password": new_password,
+                }),
+                headers=basic_auth_admin_headers,
+                content_type="application/json",
+            )
+            assert res.status_code == 204
+            assert seen_plain_text_passwords[-1] == (True, new_password)
+            with app.app_context():
+                stored = User.query.filter_by(username=user1name).one()
+                assert stored.password != original_hash
+                assert stored.session_version == original_version + 1
+                assert User(
+                    username=user1name,
+                    plain_text_password=new_password,
+                    reload_info=False,
+                ).check_password(stored.password)
+                assert not User(
+                    username=user1name,
+                    plain_text_password=user1_data["plain_text_password"],
+                    reload_info=False,
+                ).check_password(stored.password)
+        finally:
+            res = client.delete(
+                "/api/v1/pdnsadmin/users/{}".format(user1_id),
+                headers=basic_auth_admin_headers,
+                content_type="application/json",
+            )
+            assert res.status_code == 204

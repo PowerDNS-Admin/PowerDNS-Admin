@@ -35,7 +35,7 @@
                 </div>
             {% endif %}
             {% if SETTING.get('ldap_enabled') or SETTING.get('local_db_enabled') %}
-                <form action="" method="post" class="needs-validation" novalidate>
+                <form action="{{ url_for('index.login') }}" method="post" class="needs-validation" novalidate>
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     {% if otp_required %}
                         <p class="login-box-msg">Enter the authentication code for {{ username }}.</p>

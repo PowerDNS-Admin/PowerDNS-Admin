@@ -119,7 +119,10 @@ def login_via_authorization_header_or_remote_user(request):
     # rules as the login form. It does not create a server session by itself.
     if request.headers.get('Authorization'):
         from ..decorators import accept_basic_credentials
-        return accept_basic_credentials()
+        user = accept_basic_credentials()
+        if user is not None:
+            g._request_loader_authenticated = True
+        return user
 
     # Try login by checking a REMOTE_USER environment variable
     remote_user = request.remote_user
@@ -138,6 +141,7 @@ def login_via_authorization_header_or_remote_user(request):
         if valid_remote_user:
             # If we were successful in authenticating a trusted remote user, store it in session
             session['remote_user'] = valid_remote_user.username
+            g._request_loader_authenticated = True
 
         return valid_remote_user
 

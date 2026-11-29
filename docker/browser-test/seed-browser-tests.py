@@ -32,6 +32,8 @@ def main():
             "bg_domain_updates": False,
         }
         for name, value in settings.items():
+            if Setting().deployment_source(name):
+                continue
             if not Setting().set(name, value):
                 raise RuntimeError("Could not seed setting: {0}".format(name))
 
