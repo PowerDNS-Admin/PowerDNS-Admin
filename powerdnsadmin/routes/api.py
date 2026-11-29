@@ -139,6 +139,13 @@ def get_user_apikeys(domain_name=None):
     ]
 
 
+def _request_json_object():
+    data = request.get_json()
+    if not isinstance(data, dict):
+        abort(400, description='Expected a JSON object')
+    return data
+
+
 def _user_confirmed(value):
     if value is None or isinstance(value, bool):
         return value
@@ -803,7 +810,7 @@ def api_create_user():
     """
     Create new user
     """
-    data = request.get_json()
+    data = _request_json_object()
     username = data.get('username', None)
     password = data.get('password', None)
     plain_text_password = (
@@ -888,7 +895,7 @@ def api_update_user(user_id):
     """
     Update existing user
     """
-    data = request.get_json()
+    data = _request_json_object()
     username = data.get('username', None)
     password = data.get('password', None)
     plain_text_password = (
@@ -1068,7 +1075,7 @@ def api_create_account():
     if current_user.role.name not in ['Administrator', 'Operator']:
         msg = f"{current_user.role.name} role cannot create accounts"
         raise NotEnoughPrivileges(message=msg)
-    data = request.get_json()
+    data = _request_json_object()
     name = data.get('name', None)
     description = data.get('description', None)
     contact = data.get('contact', None)
@@ -1111,7 +1118,7 @@ def api_create_account():
 @api_role_can('update accounts')
 @csrf.exempt
 def api_update_account(account_id):
-    data = request.get_json()
+    data = _request_json_object()
     name = data.get('name', None)
     description = data.get('description', None)
     contact = data.get('contact', None)

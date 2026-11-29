@@ -1,3 +1,5 @@
+import pytest
+
 from powerdnsadmin.models.user import User
 
 
@@ -28,3 +30,17 @@ def test_user_api_normalizes_confirmation_status(
     assert invalid.status_code == 400
     with app.app_context():
         assert User.query.filter_by(username=username).one().confirmed is False
+
+
+@pytest.mark.parametrize('body', ('[]', 'null', '"value"', '1'))
+def test_user_and_account_api_require_json_objects(
+    client, initial_data, basic_auth_admin_headers, body,
+):
+    users = '/api/v1/pdnsadmin/users'
+    accounts = '/api/v1/pdnsadmin/accounts'
+    for method, path in [('POST', users), ('PUT', f'{users}/1'), ('POST', accounts), ('PUT', f'{accounts}/1')]:
+        response = client.open(
+            path, method=method, data=body, content_type='application/json',
+            headers=basic_auth_admin_headers,
+        )
+        assert response.status_code == 400, (method, path, response.get_json())
