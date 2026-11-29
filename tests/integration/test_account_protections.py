@@ -6,6 +6,7 @@ from datetime import datetime
 
 import bcrypt
 import pyotp
+import pytest
 
 from powerdnsadmin.lib.password_login import register_otp_failure
 from powerdnsadmin.models.base import db
@@ -234,6 +235,118 @@ def test_ldap_browser_session_cannot_set_a_local_password(
 
     assert response.status_code == 200
     assert_profile_backdoor_not_written(app, username)
+
+
+@pytest.mark.parametrize('role_name', ['Administrator', 'Operator'])
+def test_ldap_browser_session_cannot_set_own_local_password_via_admin_user_editor(
+        app, client, initial_data, monkeypatch, role_name):
+    username = 'ldap-admin-editor-{0}'.format(role_name.lower())
+    ldap_password = 'DevPassword123!'
+    create_ldap_managed_user(app, username, role_name=role_name)
+    monkeypatch.setattr(User, 'is_validate',
+                        ldap_password_validator(username, ldap_password))
+
+    login_page = client.get('/login')
+    login_response = client.post(
+        '/login',
+        data={
+            'username': username,
+            'password': ldap_password,
+            'auth_method': 'LDAP',
+            '_csrf_token': csrf_token(login_page),
+        },
+    )
+    assert login_response.status_code == 302
+
+    editor_page = client.get('/admin/user/edit/{0}'.format(username))
+    assert editor_page.status_code == 200
+    assert b'Externally authenticated users cannot set a local password.' in editor_page.data
+
+    response = client.post(
+        '/admin/user/edit/{0}'.format(username),
+        data={
+            'firstname': 'Kept',
+            'lastname': 'Access',
+            'email': '{0}@example.org'.format(username),
+            'password': 'NewLocalPass1!',
+            '_csrf_token': csrf_token(editor_page),
+        },
+    )
+
+    assert response.status_code == 403
+    assert_profile_backdoor_not_written(app, username)
+
+
+def test_ldap_basic_identity_cannot_set_own_local_password_via_admin_user_editor(
+        app, client, initial_data, monkeypatch):
+    username = 'ldap-basic-admin-editor'
+    ldap_password = 'DevPassword123!'
+    create_ldap_managed_user(app, username, role_name='Administrator')
+    monkeypatch.setattr(User, 'is_validate',
+                        ldap_password_validator(username, ldap_password))
+
+    login_page = client.get('/login')
+    token = csrf_token(login_page)
+    with client.session_transaction() as session:
+        session['authentication_type'] = 'LOCAL'
+
+    response = client.post(
+        '/admin/user/edit/{0}?auth_method=LDAP'.format(username),
+        headers=basic_auth_headers(username, ldap_password),
+        data={
+            'firstname': 'Kept',
+            'lastname': 'Access',
+            'email': '{0}@example.org'.format(username),
+            'password': 'NewLocalPass1!',
+            '_csrf_token': token,
+        },
+    )
+
+    assert response.status_code == 403
+    assert_profile_backdoor_not_written(app, username)
+
+
+def test_local_browser_session_can_still_update_own_password_via_admin_user_editor(
+        app, client, initial_data):
+    username = 'local-admin-editor'
+    original_password = 'OriginalLocalPassword123!'
+    replacement_password = 'ReplacementLocalPassword123!'
+    with app.app_context():
+        role = Role.query.filter_by(name='Administrator').one()
+        user = User(username=username,
+                    plain_text_password=original_password,
+                    firstname='Local',
+                    lastname='Admin',
+                    email='{0}@example.org'.format(username),
+                    role_id=role.id,
+                    reload_info=False)
+        result = user.create_local_user()
+        assert result['status']
+
+    login(client, app, username=username, password=original_password)
+    editor_page = client.get('/admin/user/edit/{0}'.format(username))
+    assert editor_page.status_code == 200
+    assert b'Externally authenticated users cannot set a local password.' not in editor_page.data
+
+    response = client.post(
+        '/admin/user/edit/{0}'.format(username),
+        data={
+            'firstname': 'Local',
+            'lastname': 'Admin',
+            'email': '{0}@example.org'.format(username),
+            'password': replacement_password,
+            '_csrf_token': csrf_token(editor_page),
+        },
+    )
+
+    assert response.status_code == 302
+    with app.app_context():
+        db.session.expire_all()
+        account = User.query.filter_by(username=username).one()
+        verifier = User(username=username,
+                        plain_text_password=replacement_password,
+                        reload_info=False)
+        assert verifier.check_password(account.password)
 
 
 def test_browser_and_api_basic_auth_honor_mfa(

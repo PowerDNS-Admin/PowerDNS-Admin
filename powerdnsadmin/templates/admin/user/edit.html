@@ -62,7 +62,11 @@
                                     <label class="form-label" for="password">Password</label>
                                     <input type="password" class="form-control {% if blank_password %}is-invalid{% endif %}"
                                            placeholder="Password {% if create %}(Required){% else %}(Leave blank to keep unchanged){% endif %}"
-                                           name="password" id="password">
+                                           name="password" id="password"
+                                           {% if self_password_locked %}disabled{% endif %}>
+                                    {% if self_password_locked %}
+                                        <div class="form-text">Externally authenticated users cannot set a local password.</div>
+                                    {% endif %}
                                     {% if blank_password %}
                                         <div class="invalid-feedback">The password cannot be blank.</div>
                                     {% endif %}
