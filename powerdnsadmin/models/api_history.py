@@ -1,4 +1,5 @@
-from datetime import datetime
+
+from powerdnsadmin.lib.utc import utc_now_naive
 
 from .base import db
 
@@ -15,7 +16,7 @@ class ApiHistory(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     created_on = db.Column(
-        db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+        db.DateTime, nullable=False, default=utc_now_naive, index=True)
     method = db.Column(db.String(16), nullable=False)
     path = db.Column(db.String(512), nullable=False)
     query_string = db.Column(db.Text(), nullable=True)
@@ -33,5 +34,4 @@ class ApiHistory(db.Model):
     response_body = db.Column(db.Text(), nullable=True)
 
     def __repr__(self):
-        return '<ApiHistory {0} {1} {2}>'.format(
-            self.method, self.path, self.status_code)
+        return f'<ApiHistory {self.method} {self.path} {self.status_code}>'

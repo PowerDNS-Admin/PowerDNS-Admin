@@ -1,18 +1,24 @@
-from .base import (
-    captcha, csrf, login_manager, handle_bad_request, handle_unauthorized_access,
-    handle_access_forbidden, handle_page_not_found, handle_internal_server_error
-)
-
-from .index import index_bp
-from .user import user_bp
-from .dashboard import dashboard_bp
-from .domain import domain_bp
 from .admin import admin_bp
 from .api import api_bp, apilist_bp
+from .base import (
+    captcha,
+    csrf,
+    handle_access_forbidden,
+    handle_bad_request,
+    handle_internal_server_error,
+    handle_page_not_found,
+    handle_unauthorized_access,
+    login_manager,
+)
+from .dashboard import dashboard_bp
+from .domain import domain_bp
 from .dyndns import dyndns_bp
-from .swagger import swagger_bp
+from .index import index_bp
 from .oauth import oauth_bp
+from .ptr import ptr_bp
 from .saml import saml_bp
+from .swagger import swagger_bp
+from .user import user_bp
 
 
 def init_app(app):
@@ -33,7 +39,9 @@ def init_app(app):
         # the session Flask-Login just created is saved for Flask's 31-day
         # default.
         from datetime import timedelta
+
         from flask import current_app, request, session
+
         from ..models.setting import Setting
 
         cookie_name = current_app.config.get(
@@ -57,6 +65,7 @@ def init_app(app):
     app.register_blueprint(user_bp)
     app.register_blueprint(dashboard_bp)
     app.register_blueprint(domain_bp)
+    app.register_blueprint(ptr_bp)
     app.register_blueprint(admin_bp)
     app.register_blueprint(api_bp)
     app.register_blueprint(apilist_bp)

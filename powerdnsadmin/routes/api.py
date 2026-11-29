@@ -140,6 +140,23 @@ def get_user_apikeys(domain_name=None):
     ]
 
 
+def _request_json_object():
+    data = request.get_json()
+    if not isinstance(data, dict):
+        abort(400, description='Expected a JSON object')
+    return data
+
+
+def _user_confirmed(value):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value in ('0', '1'):
+        return value == '1'
+    abort(400, description='confirmed must be a Boolean or a legacy 0 or 1 value')
+
+
 def get_role_id(role_name, role_id=None):
     if role_id:
         if role_name:
@@ -308,8 +325,9 @@ def api_login_create_zone():
                                   headers=headers,
                                   accept='application/json; q=1',
                                   verify=Setting().get('verify_ssl_connections'))
-    except Exception:
-        current_app.logger.exception("Cannot create zone. Error: ")
+    except Exception as e:
+        current_app.logger.error(f"Cannot create zone. Error: {e}")
+        current_app.logger.debug("API exception details", exc_info=True)
         abort(500)
 
     if resp.status_code == 201:
@@ -397,8 +415,9 @@ def api_login_delete_zone(domain_name):
                 created_by=current_user.username)
             history.add()
 
-    except Exception:
-        current_app.logger.exception('Error: ')
+    except Exception as e:
+        current_app.logger.error(f'Error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         abort(500)
 
     return resp.content, resp.status_code, resp.headers.items()
@@ -502,8 +521,9 @@ def api_generate_apikey():
 
     try:
         apikey.create()
-    except Exception:
-        current_app.logger.exception('Error: ')
+    except Exception as e:
+        current_app.logger.error(f'Error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         raise ApiKeyCreateFail(message='Api key create failed')
 
     apikey.plain_key = b64encode(apikey.plain_key.encode('utf-8')).decode('utf-8')
@@ -535,16 +555,18 @@ def api_get_apikeys(domain_name):
             try:
                 apikeys = get_user_apikeys()
                 current_app.logger.debug(apikey_schema.dump(apikeys))
-            except Exception:
-                current_app.logger.exception('Error: ')
+            except Exception as e:
+                current_app.logger.error(f'Error: {e}')
+                current_app.logger.debug("API exception details", exc_info=True)
                 abort(500)
     else:
         current_app.logger.debug("Getting all zones for administrative user")
         try:
             apikeys = ApiKey.query.all()
             current_app.logger.debug(apikey_schema.dump(apikeys))
-        except Exception:
-            current_app.logger.exception('Error: ')
+        except Exception as e:
+            current_app.logger.error(f'Error: {e}')
+            current_app.logger.debug("API exception details", exc_info=True)
             abort(500)
 
     return jsonify(apikey_schema.dump(apikeys)), 200
@@ -603,8 +625,9 @@ def api_delete_apikey(apikey_id):
 
     try:
         apikey.delete()
-    except Exception:
-        current_app.logger.exception('Error: ')
+    except Exception as e:
+        current_app.logger.error(f'Error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         abort(500)
 
     return '', 204
@@ -757,8 +780,9 @@ def api_update_apikey(apikey_id):
                       domains=domains,
                       accounts=accounts,
                       description=description)
-    except Exception:
-        current_app.logger.exception('Error: ')
+    except Exception as e:
+        current_app.logger.error(f'Error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         abort(500)
 
     return '', 204
@@ -787,7 +811,7 @@ def api_create_user():
     """
     Create new user
     """
-    data = request.get_json()
+    data = _request_json_object()
     username = data.get('username', None)
     password = data.get('password', None)
     plain_text_password = (
@@ -797,7 +821,7 @@ def api_create_user():
     lastname = data.get('lastname', None)
     email = data.get('email', None)
     otp_secret = data.get('otp_secret', None)
-    confirmed = data.get('confirmed', None)
+    confirmed = _user_confirmed(data.get('confirmed'))
     role_name = data.get('role_name', None)
     role_id = data.get('role_id', None)
 
@@ -805,12 +829,6 @@ def api_create_user():
     if not username:
         current_app.logger.debug(f'Invalid username {username}')
         abort(400)
-    if not confirmed:
-        confirmed = False
-    elif confirmed is not True:
-        current_app.logger.debug(f'Invalid confirmed {confirmed}')
-        abort(400)
-
     if otp_secret and (
             getattr(current_user, 'role', None) is None
             or current_user.role.name != 'Administrator'):
@@ -849,12 +867,13 @@ def api_create_user():
         role_id=role_id,
         email=email,
         otp_secret=otp_secret,
-        confirmed=confirmed,
+        confirmed=confirmed if confirmed is not None else False,
     )
     try:
         result = user.create_local_user()
-    except Exception:
-        current_app.logger.exception('Create user (%s, %s) failed', username, email)
+    except Exception as e:
+        current_app.logger.error(f'Create user ({username}, {email}) error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         raise UserCreateFail(message='User create failed')
     if not result['status']:
         current_app.logger.warning('Create user ({}, {}) error: {}'.format(
@@ -877,7 +896,7 @@ def api_update_user(user_id):
     """
     Update existing user
     """
-    data = request.get_json()
+    data = _request_json_object()
     username = data.get('username', None)
     password = data.get('password', None)
     plain_text_password = (
@@ -887,7 +906,7 @@ def api_update_user(user_id):
     lastname = data.get('lastname', None)
     email = data.get('email', None)
     otp_secret = data.get('otp_secret', None)
-    confirmed = data.get('confirmed', None)
+    confirmed = _user_confirmed(data.get('confirmed'))
     role_name = data.get('role_name', None)
     role_id = data.get('role_id', None)
 
@@ -967,8 +986,9 @@ def api_update_user(user_id):
         f"Updating user {user_id} ({user.username})")
     try:
         result = user.update_local_user()
-    except Exception:
-        current_app.logger.exception(f'Create user ({username}, {email}) error: ')
+    except Exception as e:
+        current_app.logger.error(f'Create user ({username}, {email}) error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         raise UserUpdateFail(message='User update failed')
     if not result['status']:
         current_app.logger.warning('Update user ({}, {}) error: {}'.format(
@@ -1056,7 +1076,7 @@ def api_create_account():
     if current_user.role.name not in ['Administrator', 'Operator']:
         msg = f"{current_user.role.name} role cannot create accounts"
         raise NotEnoughPrivileges(message=msg)
-    data = request.get_json()
+    data = _request_json_object()
     name = data.get('name', None)
     description = data.get('description', None)
     contact = data.get('contact', None)
@@ -1081,8 +1101,9 @@ def api_create_account():
 
     try:
         result = account.create_account()
-    except Exception:
-        current_app.logger.exception('Error: ')
+    except Exception as e:
+        current_app.logger.error(f'Error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         raise AccountCreateFail(message='Account create failed')
     if not result['status']:
         raise AccountCreateFail(message=result['msg'])
@@ -1098,7 +1119,7 @@ def api_create_account():
 @api_role_can('update accounts')
 @csrf.exempt
 def api_update_account(account_id):
-    data = request.get_json()
+    data = _request_json_object()
     name = data.get('name', None)
     description = data.get('description', None)
     contact = data.get('contact', None)

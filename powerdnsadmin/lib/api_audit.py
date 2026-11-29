@@ -1,11 +1,13 @@
 import base64
 import binascii
 import json
-from datetime import datetime
+from contextlib import suppress
 from urllib.parse import parse_qsl, urlencode
 
 from flask import current_app, g, request
 from sqlalchemy.orm import Session
+
+from powerdnsadmin.lib.utc import utc_now_naive
 
 from ..models.api_history import ApiHistory
 from ..models.base import db
@@ -234,7 +236,7 @@ def record_api_request(response):
         query_string = redact_query_string(
             request.query_string.decode('utf-8', errors='replace'))
         row = ApiHistory(
-            created_on=datetime.utcnow(),
+            created_on=utc_now_naive(),
             method=_clip(request.method, 16) or 'GET',
             path=_clip(path, _MAX_PATH_LENGTH) or '/api',
             query_string=query_string,
@@ -253,7 +255,5 @@ def record_api_request(response):
         )
         _insert(row)
     except Exception:
-        try:
+        with suppress(Exception):
             current_app.logger.exception('Failed to record API history')
-        except Exception:
-            pass

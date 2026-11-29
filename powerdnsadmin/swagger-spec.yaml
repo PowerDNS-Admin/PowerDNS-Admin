@@ -1191,8 +1191,8 @@ paths:
                 type: string
                 description: OTP secret (base32; new values must decode to at least 112 bits)
               confirmed:
-                type: string
-                description: Confirmed status
+                type: boolean
+                description: Confirmed status. Legacy integer and string values 0 and 1 are accepted.
               role_name:
                 type: string
                 description: Name of role to be assigned to user (default 'User')
@@ -1296,8 +1296,8 @@ paths:
                 type: string
                 description: OTP secret (base32; new values must decode to at least 112 bits)
               confirmed:
-                type: string
-                description: Confirmed status
+                type: boolean
+                description: Confirmed status. Legacy integer and string values 0 and 1 are accepted.
               role_name:
                 type: string
                 description: Name of role to be assigned to user (default 'User')
