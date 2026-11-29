@@ -302,18 +302,30 @@ def record_changelog(domain_name, record_name, record_type):
     return render_template('domain_changelog.html', domain=domain, allHistoryChanges=changes_set,
                             record_name = record_name, record_type = record_type)
 
+def _zone_account_id():
+    value = request.form.get('accountid')
+    if value in ('', '0'):
+        return 0
+    if value is None or not value.isascii() or not value.isdecimal() or len(value) > 10:
+        abort(400, description='Please use a valid Account')
+    account_id = int(value)
+    if not 0 < account_id <= 2**31 - 1 or db.session.get(Account, account_id) is None:
+        abort(400, description='Please use a valid Account')
+    return account_id
+
+
 @domain_bp.route('/add', methods=['GET', 'POST'])
 @login_required
 @can_create_domain
 def add():
     templates = DomainTemplate.query.all()
     if request.method == 'POST':
+        account_id = _zone_account_id()
         try:
             domain_name = request.form.getlist('domain_name')[0]
             domain_type = request.form.getlist('radio_type')[0]
             domain_template = request.form.getlist('domain_template')[0]
             soa_edit_api = request.form.getlist('radio_type_soa_edit_api')[0]
-            account_id = request.form.getlist('accountid')[0]
             catalog_name = request.form.get('catalog_name') or None
 
             if ' ' in domain_name or not domain_name or not domain_type:
@@ -329,7 +341,7 @@ def add():
                 user_accounts_ids = current_user.get_accounts()
                 user_accounts_ids = [x.id for x in user_accounts_ids]
                 # User may not create domains without Account
-                if int(account_id) == 0 or int(account_id) not in user_accounts_ids:
+                if account_id not in user_accounts_ids:
                     return render_template(
                         'errors/400.html',
                         msg="Please use a valid Account"), 400
@@ -341,7 +353,8 @@ def add():
             try:
                 domain_name = to_idna(domain_name, 'encode')
             except Exception:
-                current_app.logger.exception("Cannot encode the zone name %s", domain_name)
+                current_app.logger.error(f"Cannot encode the zone name {domain_name}")
+                current_app.logger.debug("Zone operation exception details", exc_info=True)
                 return render_template(
                     'errors/400.html',
                     msg="Please enter a valid zone name"), 400
@@ -452,7 +465,8 @@ def add():
                     else:
                         history = History(
                             msg=
-                            f'Failed to apply template {template.name} to {domain_name}.',
+                            f'Failed to apply template {template.name} to {domain_name}.'
+                            ,
                             detail = json.dumps(result),
                             created_by=current_user.username)
                         history.add()
@@ -460,8 +474,9 @@ def add():
             else:
                 return render_template('errors/400.html',
                                        msg=result['msg']), 400
-        except Exception:
-            current_app.logger.exception('Cannot add zone')
+        except Exception as e:
+            current_app.logger.error(f'Cannot add zone. Error: {e}')
+            current_app.logger.debug("Zone operation exception details", exc_info=True)
             abort(500)
 
     # Get
@@ -666,8 +681,7 @@ def change_account(domain_name):
     if not domain:
         abort(404)
 
-    account_id = request.form.get('accountid')
-    status = Domain(name=domain.name).assoc_account(account_id)
+    status = Domain(name=domain.name).assoc_account(_zone_account_id())
     if status['status']:
         return redirect(url_for('domain.setting', domain_name=domain.name))
     else:
@@ -730,8 +744,10 @@ def record_apply(domain_name):
                 created_by=current_user.username)
             history.add()
             return make_response(jsonify(result), 400)
-    except Exception:
-        current_app.logger.exception('Cannot apply record changes')
+    except Exception as e:
+        current_app.logger.error(
+            f'Cannot apply record changes. Error: {e}')
+        current_app.logger.debug("Zone operation exception details", exc_info=True)
         return make_response(
             jsonify({
                 'status': 'error',
@@ -771,8 +787,9 @@ def record_update(domain_name):
                     'status': 'error',
                     'msg': result['msg']
                 }), 500)
-    except Exception:
-        current_app.logger.exception('Cannot update record')
+    except Exception as e:
+        current_app.logger.error(f'Cannot update record. Error: {e}')
+        current_app.logger.debug("Zone operation exception details", exc_info=True)
         return make_response(
             jsonify({
                 'status': 'error',
@@ -886,7 +903,8 @@ def admin_setdomainsetting(domain_name):
                     if domain.add_setting(new_setting, new_value):
                         history = History(
                             msg=
-                            f'New setting {new_setting} with value {new_value} for {pretty_domain_name(domain_name)} has been created',
+                            f'New setting {new_setting} with value {new_value} for {pretty_domain_name(domain_name)} has been created'
+                            ,
                             created_by=current_user.username,
                             domain_id=domain.id)
                         history.add()
@@ -907,8 +925,10 @@ def admin_setdomainsetting(domain_name):
                         'status': 'error',
                         'msg': 'Action not supported.'
                     }), 400)
-        except Exception:
-            current_app.logger.exception('Cannot change zone setting')
+        except Exception as e:
+            current_app.logger.error(
+                f'Cannot change zone setting. Error: {e}')
+            current_app.logger.debug("Zone operation exception details", exc_info=True)
             return make_response(
                 jsonify({
                     'status':

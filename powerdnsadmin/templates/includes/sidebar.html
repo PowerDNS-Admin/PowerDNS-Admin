@@ -29,6 +29,13 @@
                         <p>Dashboard</p>
                     </a>
                 </li>
+                <li class="nav-item">
+                    <a href="{{ url_for('ptr.helper') }}"
+                       class="nav-link{% if active_page == 'ptr_helper' %} active{% endif %}">
+                        <i class="nav-icon fa-solid fa-arrow-right-arrow-left"></i>
+                        <p>PTR Helper</p>
+                    </a>
+                </li>
                 {% if SETTING.get('allow_user_create_domain') or is_admin_ops %}
                     <li class="nav-item">
                         <a href="{{ url_for('domain.add') }}"

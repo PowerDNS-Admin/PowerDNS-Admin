@@ -2,10 +2,9 @@ import datetime
 import os
 
 from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
-
 
 CRYPT_PATH = os.path.abspath(os.path.dirname(os.path.realpath(__file__)) + "/../../")
 CERT_FILE = CRYPT_PATH + "/saml_cert.crt"
@@ -39,6 +38,7 @@ def create_self_signed_cert():
         x509.NameAttribute(NameOID.COMMON_NAME, "PowerDNS-Admin"),
     ])
 
+    now = datetime.datetime.now(datetime.UTC)
     cert = x509.CertificateBuilder().subject_name(
         subject
     ).issuer_name(
@@ -48,9 +48,9 @@ def create_self_signed_cert():
     ).serial_number(
         x509.random_serial_number()
     ).not_valid_before(
-        datetime.datetime.utcnow()
+        now
     ).not_valid_after(
-        datetime.datetime.utcnow() + datetime.timedelta(days=10*365)
+        now + datetime.timedelta(days=10*365)
     ).sign(key, hashes.SHA256())
 
     # Write our certificate out to disk.

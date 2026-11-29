@@ -1,7 +1,6 @@
 import json
 import re
 from base64 import b64encode
-from datetime import datetime
 
 from powerdnsadmin.lib.api_audit import (
     redact_for_audit,
@@ -10,6 +9,7 @@ from powerdnsadmin.lib.api_audit import (
     serialize_response_text,
     should_audit_path,
 )
+from powerdnsadmin.lib.utc import utc_now_naive
 from powerdnsadmin.models.api_history import ApiHistory
 from powerdnsadmin.models.api_key import ApiKey
 from powerdnsadmin.models.base import db
@@ -205,7 +205,7 @@ def test_failed_credentials_are_audited_without_the_secret(
     basic = b64encode(b'admin:wrong-password').decode('utf-8')
     rejected_basic = client.get(
         '/api/v1/pdnsadmin/users',
-        headers={'Authorization': 'Basic {}'.format(basic)},
+        headers={'Authorization': f'Basic {basic}'},
     )
     assert rejected_basic.status_code == 401
 
@@ -276,7 +276,8 @@ def test_localhost_passthrough_is_audited_with_other_api_calls(
     class ForwardResponse:
         content = b'[]'
         status_code = 200
-        headers = {}
+        def __init__(self):
+            self.headers = {}
 
     monkeypatch.setattr(
         'powerdnsadmin.routes.api.helper.forward_request',
@@ -348,7 +349,7 @@ def _login(client, username, password):
 
 def _add_api_history(app, **overrides):
     values = {
-        'created_on': datetime.utcnow(),
+        'created_on': utc_now_naive(),
         'method': 'POST',
         'path': '/api/v1/pdnsadmin/users',
         'query_string': 'auth_method=LOCAL',

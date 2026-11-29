@@ -1,7 +1,8 @@
-from datetime import datetime
 
-from .base import db
+from powerdnsadmin.lib.utc import utc_now_naive
+
 from ..lib.client_request import request_host_and_user_agent
+from .base import db
 
 
 class History(db.Model):
@@ -11,7 +12,7 @@ class History(db.Model):
     # detail = db.Column(db.Text().with_variant(db.Text(length=2**24-2), 'mysql'))
     detail = db.Column(db.Text())
     created_by = db.Column(db.String(128))
-    created_on = db.Column(db.DateTime, index=True, default=datetime.utcnow)
+    created_on = db.Column(db.DateTime, index=True, default=utc_now_naive)
     domain_id = db.Column(db.Integer,
                           db.ForeignKey('domain.id', ondelete='SET NULL'),
                           nullable=True)
@@ -29,7 +30,7 @@ class History(db.Model):
         self.user_agent = user_agent
 
     def __repr__(self):
-        return '<History {0}>'.format(self.msg)
+        return f'<History {self.msg}>'
 
     def add(self):
         """
