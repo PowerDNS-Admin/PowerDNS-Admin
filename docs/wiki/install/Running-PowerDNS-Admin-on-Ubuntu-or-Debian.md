@@ -16,27 +16,15 @@ Older systems might also need the following:
 sudo apt install -y libssl-dev libxml2-dev libxslt1-dev libxmlsec1-dev libffi-dev apt-transport-https virtualenv
 ```
 
-### Install NodeJs
+### Install Node.js and enable Yarn
 
 ```bash
-curl -sL https://deb.nodesource.com/setup_14.x | sudo bash -
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo bash -
 sudo apt install -y nodejs
+sudo corepack enable
 ```
 
-### Install yarn to build asset files
-For Debian 11 (bullseye) and above:
-```bash
-curl -sL https://dl.yarnpkg.com/debian/pubkey.gpg | gpg --dearmor | sudo tee /usr/share/keyrings/yarnkey.gpg >/dev/null
-echo "deb [signed-by=/usr/share/keyrings/yarnkey.gpg] https://dl.yarnpkg.com/debian stable main" | sudo tee /etc/apt/sources.list.d/yarn.list
-sudo apt update && sudo apt install -y yarn
-```
-For older Debian systems:
-```bash
-sudo curl -sS https://dl.yarnpkg.com/debian/pubkey.gpg | apt-key add -
-echo "deb https://dl.yarnpkg.com/debian/ stable main" | sudo tee /etc/apt/sources.list.d/yarn.list
-sudo apt update -y
-sudo apt install -y yarn
-```
+The project pins Yarn 4 in `package.json`; Corepack selects that version automatically when `yarn` runs in the checkout.
 
 ### Checkout source code and create virtualenv
 _**Note:**_ Please adjust `/opt/web/powerdns-admin` to your local web application directory
@@ -74,7 +62,8 @@ flask db upgrade
 Then generate asset files
 
 ```bash
-yarn install --pure-lockfile
+yarn install --immutable --inline-builds
+ln -s ../../node_modules powerdnsadmin/static/node_modules
 flask assets build
 ```
 

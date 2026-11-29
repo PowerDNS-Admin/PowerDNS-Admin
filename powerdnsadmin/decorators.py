@@ -245,6 +245,7 @@ def accept_basic_credentials():
             'Basic authentication rejected for user {0}: {1}'.format(
                 username, blocked))
         return None
+    g.basic_auth_method = auth_method
     return User.query.filter(User.username == username).first()
 
 

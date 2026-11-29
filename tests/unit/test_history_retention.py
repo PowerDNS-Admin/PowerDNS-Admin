@@ -2,6 +2,8 @@ import json
 import logging
 import re
 
+import pyotp
+
 from powerdnsadmin.models.base import db
 from powerdnsadmin.models.domain import Domain
 from powerdnsadmin.models.history import History
@@ -91,7 +93,7 @@ def test_disabling_two_factor_records_the_source_address(
     target = app.config['TEST_USER']
     with app.app_context():
         account = User.query.filter_by(username=target).one()
-        account.otp_secret = 'JBSWY3DPEHPK3PXP'
+        account.otp_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
         db.session.commit()
 
     _login(client, app)
@@ -142,23 +144,41 @@ def test_enabling_two_factor_records_the_source_address(
     assert signed_in.status_code == 302
 
     profile = client.get('/user/profile')
+    csrf_token = _csrf_token(profile)
+    headers = {
+        'X-CSRFToken': csrf_token,
+        'X-Forwarded-For': '203.0.113.44',
+    }
+    started = client.post(
+        '/user/profile',
+        json={
+            'action': 'enable_otp',
+            'data': {'enable_otp': True},
+            '_csrf_token': csrf_token,
+        },
+        headers=headers,
+    )
+    assert started.status_code == 200
+    pending_secret = started.get_json()['otp_secret']
+
     response = client.post(
         '/user/profile',
         json={
             'action': 'enable_otp',
-            'data': {'enable_otp': True, 'otp_token': ''},
-            '_csrf_token': _csrf_token(profile),
+            'data': {
+                'enable_otp': True,
+                'otp_token': pyotp.TOTP(pending_secret).now(),
+            },
+            '_csrf_token': csrf_token,
         },
-        headers={
-            'X-CSRFToken': _csrf_token(profile),
-            'X-Forwarded-For': '203.0.113.44',
-        },
+        headers=headers,
     )
     assert response.status_code == 200
 
     with app.app_context():
         account = User.query.filter_by(username=username).one()
-        assert account.otp_secret
+        assert account.otp_secret == pending_secret
+        assert not account.otp_pending_secret
         row = History.query.filter(
             History.msg.like('Two factor authentication enabled%')).one()
         assert row.msg == (

@@ -32,12 +32,9 @@ pip install -U virtualenv
 yum install gcc openldap-devel xmlsec1-devel xmlsec1-openssl libtool-ltdl-devel
 ```
 
-### Install yarn to build asset files + Nodejs 14:
-```
-curl -sL https://rpm.nodesource.com/setup_14.x | bash -
-curl -sL https://dl.yarnpkg.com/rpm/yarn.repo -o /etc/yum.repos.d/yarn.repo
-yum install yarn
-```
+### Install Node.js and enable Yarn
+
+This legacy guide predates the current frontend toolchain. Install Node.js 20 or newer and enable Corepack as described in the [general installation guide](General.md#frontend-asset-toolchain). Do not install the Yarn Classic package from the old yarnpkg RPM repository.
 
 ### Checkout source code and create virtualenv:
 NOTE: Please adjust `/opt/web/powerdns-admin` to your local web application directory
@@ -70,7 +67,8 @@ flask db upgrade
 
 **Also, we should generate asset files:**
 ```
-yarn install --pure-lockfile
+yarn install --immutable --inline-builds
+ln -s ../../node_modules powerdnsadmin/static/node_modules
 flask assets build
 ```
 
