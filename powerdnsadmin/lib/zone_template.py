@@ -8,13 +8,9 @@ def expand_record_name(name, zone):
     if ZONE_VARIABLE not in name:
         return name
 
-    expanded = name.replace(ZONE_VARIABLE, zone)
-    if name.rstrip('.').endswith(ZONE_VARIABLE):
-        owner = expanded.rstrip('.')
-        if owner == zone:
-            return '@'
-        return owner.removesuffix('.' + zone)
-    return expanded
+    labels = name.rstrip('.').split('.')
+    relative = '.'.join(label for label in labels if label != ZONE_VARIABLE)
+    return relative.replace(ZONE_VARIABLE, zone) or '@'
 
 
 def expand_record_data(data, record_type, zone):
