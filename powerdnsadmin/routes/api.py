@@ -33,6 +33,7 @@ from ..lib.schema import (
     ApiKeySchema, DomainSchema, ApiPlainKeySchema, UserSchema, AccountSchema,
     UserDetailedSchema,
 )
+from ..lib.totp import secret_meets_enrollment_policy
 from ..lib.user_authorization import user_update_authorization_error
 from ..lib.apikey_authorization import (
     is_exact_role_name, apikey_administration_error)
@@ -787,6 +788,10 @@ def api_create_user():
             or current_user.role.name != 'Administrator'):
         raise NotEnoughPrivileges(
             message='Only an Administrator can set a two-factor secret')
+    if otp_secret and not secret_meets_enrollment_policy(otp_secret):
+        current_app.logger.debug(
+            'Rejecting a two-factor secret below the enrollment policy')
+        abort(400)
     if not plain_text_password and not password:
         plain_text_password = ''.join(
             secrets.choice(string.ascii_letters + string.digits)
@@ -923,6 +928,10 @@ def api_update_user(user_id):
             raise NotEnoughPrivileges(
                 message='Two-factor authentication can only be changed '
                         'after presenting the current code on the profile page')
+        if otp_secret and not secret_meets_enrollment_policy(otp_secret):
+            current_app.logger.debug(
+                'Rejecting a two-factor secret below the enrollment policy')
+            abort(400)
         user.otp_secret = otp_secret
         user.otp_last_used = None
     if confirmed is not None:

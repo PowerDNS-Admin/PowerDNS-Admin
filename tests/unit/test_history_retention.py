@@ -91,7 +91,7 @@ def test_disabling_two_factor_records_the_source_address(
     target = app.config['TEST_USER']
     with app.app_context():
         account = User.query.filter_by(username=target).one()
-        account.otp_secret = 'JBSWY3DPEHPK3PXP'
+        account.otp_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
         db.session.commit()
 
     _login(client, app)

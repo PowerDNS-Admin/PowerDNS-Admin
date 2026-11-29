@@ -4,6 +4,13 @@
 
 ### Security
 
+-   New two-factor enrollments use 160-bit TOTP secrets, and the user
+    management API rejects secrets below the NIST SP 800-63B-4 floor that
+    pyotp 2.12 enforces at construction. Secrets enrolled before this
+    release are 80 bits and keep working at verification time, so existing
+    users are not locked out after upgrading; they stay below the current
+    floor until re-enrolled. The `user.otp_secret` column is widened to 64
+    characters.
 -   Operators can no longer use the browser API-key editor to create or
     promote Administrator keys, and they cannot modify or delete existing
     Administrator keys through the browser UI or management API. API-key role
@@ -12,6 +19,12 @@
 
 ### Features
 
+-   Enrollments whose TOTP secret is below the current bit-length floor are
+    now flagged as legacy: the profile page shows the signed-in user a
+    re-enrollment notice, administrators see the indicator on the user list
+    and edit page, and API user objects carry `otp_secret_is_legacy`. The
+    flag is computed from the stored secret rather than a column, so it can
+    never drift out of sync.
 -   Remove Zone on the classic and v2 dashboards opens a confirmation dialog
     for the selected zone. Before, it opened the separate zone removal page,
     where you had to pick the zone again. A failed removal shows an error in
@@ -21,6 +34,13 @@
 
 ### Bug Fixes
 
+-   Signing in with a one-time code after using "Sign in as a different
+    user" no longer fails with "Invalid credentials". That link leaves the
+    browser on `/login?restart=1`, and the login form's empty action made
+    every later submission inherit the query string, so the code submission
+    wiped the pending sign-in before the code was ever checked. The form now
+    submits to the plain login URL, and `restart` is honored only on
+    navigation, never on a POST. (POW-1139)
 -   The Catalog Member Zones card shows again on Producer catalog zone pages.
     It had been placed inside the hidden unsaved-changes banner, so it never
     appeared. (`#1936`)

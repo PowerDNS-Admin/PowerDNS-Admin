@@ -88,6 +88,14 @@
                                     <h3 class="card-title">Two Factor Authentication</h3>
                                 </div>
                                 <div class="card-body">
+                                    {% if user.otp_secret_is_legacy %}
+                                        <div class="callout callout-warning">
+                                            This user's enrollment uses a legacy-strength secret key. It keeps
+                                            working, but it no longer meets current cryptographic
+                                            recommendations. The user can upgrade it by re-enrolling on their
+                                            profile page; disabling it here also forces a fresh enrollment.
+                                        </div>
+                                    {% endif %}
                                     <p>If two-factor authentication is configured for this user and is causing problems
                                         due to a lost device or
                                         technical issue, it can be disabled here.

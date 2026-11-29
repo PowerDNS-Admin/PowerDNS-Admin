@@ -1,5 +1,3 @@
-import os
-import base64
 import time
 import traceback
 import bcrypt
@@ -15,6 +13,7 @@ import qrcode as qrc
 import qrcode.image.svg as qrc_svg
 from io import BytesIO
 
+from ..lib.totp import OTP_SECRET_MAX_LENGTH, LegacyTOTP, secret_is_legacy_length
 from .base import db
 from .role import Role
 from .setting import Setting
@@ -90,7 +89,7 @@ class User(db.Model):
     firstname = db.Column(db.String(64))
     lastname = db.Column(db.String(64))
     email = db.Column(db.String(128))
-    otp_secret = db.Column(db.String(16))
+    otp_secret = db.Column(db.String(OTP_SECRET_MAX_LENGTH))
     otp_last_used = db.Column(db.BigInteger)
     otp_failed_attempts = db.Column(
         db.Integer, nullable=False, default=0, server_default='0')
@@ -180,7 +179,10 @@ class User(db.Model):
             Setting().get('site_name'), self.username, self.otp_secret)
 
     def verify_totp(self, token):
-        totp = pyotp.TOTP(self.otp_secret)
+        try:
+            totp = LegacyTOTP(self.otp_secret)
+        except ValueError:
+            return False
         current_timecode = int(time.time()) // totp.interval
 
         matched_timecode = None
@@ -212,6 +214,16 @@ class User(db.Model):
         window. Replacing an enrolled secret still requires a current code.
         """
         return bool(self.otp_secret) and self.otp_last_used is None
+
+    @property
+    def otp_secret_is_legacy(self):
+        """The enrolled secret sits below the strict decoded-length floor.
+
+        Computed from the secret itself, so it can never drift out of sync
+        the way a stored flag could. Legacy enrollments keep verifying but
+        are the ones a future forced re-enrollment cutover would target.
+        """
+        return secret_is_legacy_length(self.otp_secret)
 
     def get_hashed_password(self, plain_text_password=None):
         # Hash a password for the first time
@@ -805,7 +817,7 @@ class User(db.Model):
 
         if enable_otp == True:
             # generate the opt secret key
-            user.otp_secret = base64.b32encode(os.urandom(10)).decode('utf-8')
+            user.otp_secret = pyotp.random_base32()
 
         try:
             db.session.add(user)

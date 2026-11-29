@@ -166,6 +166,15 @@
                                                 </div>
                                             {% elif current_user.otp_secret %}
                                                 <p>Two-factor authentication is enabled. A current authentication code is required to turn it off.</p>
+                                                {% if current_user.otp_secret_is_legacy %}
+                                                    <div class="callout callout-warning">
+                                                        This enrollment uses a legacy-strength secret key. It
+                                                        keeps working, but it no longer meets current
+                                                        cryptographic recommendations. To upgrade it, turn
+                                                        two-factor authentication off and back on, then scan
+                                                        the new QR code with your authenticator app.
+                                                    </div>
+                                                {% endif %}
                                             {% endif %}
                                         </div>
                                         <!-- /.form-group -->

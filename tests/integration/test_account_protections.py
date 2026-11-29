@@ -351,7 +351,7 @@ def test_local_browser_session_can_still_update_own_password_via_admin_user_edit
 
 def test_browser_and_api_basic_auth_honor_mfa(
         app, client, initial_data, test_admin_user, basic_auth_admin_headers):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     try:
         blocked = client.get(
@@ -378,7 +378,7 @@ def test_browser_and_api_basic_auth_honor_mfa(
 def test_api_self_service_cannot_replace_the_mfa_secret(
         app, client, initial_data, test_admin_user, test_user,
         basic_auth_admin_headers):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     admin_id = set_otp(app, test_admin_user, secret)
     try:
         response = client.put(
@@ -409,10 +409,134 @@ def test_api_self_service_cannot_replace_the_mfa_secret(
         assert account.otp_secret == ''
 
 
+def test_api_rejects_a_non_compliant_mfa_secret(
+        app, client, initial_data, test_user, basic_auth_admin_headers):
+    # pyotp 2.12 requires at least 112 bits after decoding; the 16-character
+    # secrets enrolled before the upgrade must never be written again.
+    weak_secret = 'JBSWY3DPEHPK3PXP'
+    strong_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
+
+    created = client.post(
+        '/api/v1/pdnsadmin/users',
+        headers=basic_auth_admin_headers,
+        json={
+            'username': 'weak-otp-user',
+            'email': 'weak-otp-user@example.com',
+            'otp_secret': weak_secret,
+            'confirmed': True,
+        },
+    )
+    assert created.status_code == 400
+    with app.app_context():
+        assert User.query.filter_by(username='weak-otp-user').first() is None
+
+    with app.app_context():
+        user_id = User.query.filter_by(username=test_user).one().id
+
+    try:
+        malformed = client.put(
+            '/api/v1/pdnsadmin/users/{0}'.format(user_id),
+            headers=basic_auth_admin_headers,
+            json={'otp_secret': 'not valid base32 !!'},
+        )
+        assert malformed.status_code == 400
+
+        weak_update = client.put(
+            '/api/v1/pdnsadmin/users/{0}'.format(user_id),
+            headers=basic_auth_admin_headers,
+            json={'otp_secret': weak_secret},
+        )
+        assert weak_update.status_code == 400
+        with app.app_context():
+            assert not db.session.get(User, user_id).otp_secret
+
+        strong_update = client.put(
+            '/api/v1/pdnsadmin/users/{0}'.format(user_id),
+            headers=basic_auth_admin_headers,
+            json={'otp_secret': strong_secret},
+        )
+        assert strong_update.status_code == 204
+        with app.app_context():
+            assert db.session.get(User, user_id).otp_secret == strong_secret
+    finally:
+        set_otp(app, test_user, '')
+
+
+def enroll_otp(app, username, secret):
+    """Give the account an enrolled secret rather than a pending one.
+
+    ``otp_last_used`` marks the first accepted code; real legacy
+    enrollments have it set because their owners completed sign-ins
+    before the pyotp upgrade.
+    """
+    user_id = set_otp(app, username, secret)
+    with app.app_context():
+        account = User.query.filter_by(username=username).one()
+        account.otp_last_used = 1
+        db.session.commit()
+    return user_id
+
+
+def test_profile_flags_a_legacy_enrollment(
+        app, client, initial_data, test_admin_user):
+    login(client, app)
+    legacy_secret = 'JBSWY3DPEHPK3PXP'
+    compliant_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
+    enroll_otp(app, test_admin_user, legacy_secret)
+    try:
+        profile = client.get('/user/profile')
+        assert profile.status_code == 200
+        assert b'legacy-strength secret key' in profile.data
+
+        enroll_otp(app, test_admin_user, compliant_secret)
+        profile = client.get('/user/profile')
+        assert b'legacy-strength secret key' not in profile.data
+    finally:
+        set_otp(app, test_admin_user, '')
+
+
+def test_admin_views_flag_a_legacy_enrollment(
+        app, client, initial_data, test_admin_user, test_user):
+    login(client, app)
+    enroll_otp(app, test_user, 'JBSWY3DPEHPK3PXP')
+    try:
+        manage = client.get('/admin/manage-user')
+        assert manage.status_code == 200
+        assert b'legacy 2FA' in manage.data
+
+        edit = client.get('/admin/user/edit/{0}'.format(test_user))
+        assert edit.status_code == 200
+        assert b'legacy-strength secret key' in edit.data
+
+        set_otp(app, test_user, '')
+        manage = client.get('/admin/manage-user')
+        assert b'legacy 2FA' not in manage.data
+    finally:
+        set_otp(app, test_user, '')
+
+
+def test_api_user_object_reports_the_legacy_flag(
+        app, client, initial_data, test_user, basic_auth_admin_headers):
+    enroll_otp(app, test_user, 'JBSWY3DPEHPK3PXP')
+    try:
+        response = client.get(
+            '/api/v1/pdnsadmin/users', headers=basic_auth_admin_headers)
+        assert response.status_code == 200
+        users = {
+            row['username']: row
+            for row in response.get_json()
+        }
+        assert users[test_user]['otp_secret_is_legacy'] is True
+        admin = users[app.config['TEST_ADMIN_USER']]
+        assert admin['otp_secret_is_legacy'] is False
+    finally:
+        set_otp(app, test_user, '')
+
+
 def test_profile_cannot_disable_mfa_without_the_current_code(
         app, client, initial_data, test_admin_user):
     login(client, app)
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     try:
         profile = client.get('/user/profile')
@@ -459,7 +583,7 @@ def _lock_otp(app, username):
 def test_profile_cannot_disable_mfa_while_the_account_is_locked(
         app, client, initial_data, test_admin_user):
     login(client, app)
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     _lock_otp(app, test_admin_user)
     try:
@@ -489,7 +613,7 @@ def test_profile_cannot_disable_mfa_while_the_account_is_locked(
 def test_rejected_profile_codes_use_the_shared_lock(
         app, client, initial_data, test_admin_user):
     login(client, app)
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     try:
         profile = client.get('/user/profile')
@@ -516,7 +640,7 @@ def test_rejected_profile_codes_use_the_shared_lock(
 def test_administrator_cannot_remove_own_mfa_while_locked(
         app, client, initial_data, test_admin_user):
     login(client, app)
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     _lock_otp(app, test_admin_user)
     try:
@@ -544,7 +668,7 @@ def test_administrator_cannot_remove_own_mfa_while_locked(
 
 def test_concurrent_otp_failures_all_count(
         app, initial_data, test_admin_user):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
 
     def fail_once(_):
@@ -601,7 +725,7 @@ def test_password_change_revokes_the_other_session(
 
 def test_otp_challenge_expires_and_stops_after_repeated_failures(
         app, client, initial_data, test_admin_user):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     try:
         page = client.get('/login')
@@ -671,7 +795,7 @@ def test_otp_challenge_expires_and_stops_after_repeated_failures(
 def test_enrolled_mfa_secret_is_not_disclosed_to_the_session(
         app, client, initial_data, test_admin_user):
     login(client, app)
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     try:
         with app.app_context():
@@ -703,7 +827,7 @@ def test_enrolled_mfa_secret_is_not_disclosed_to_the_session(
 
 def test_password_change_rejects_the_pending_mfa_challenge(
         app, client, initial_data, test_admin_user):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     with app.app_context():
         original_version = User.query.filter_by(
@@ -787,7 +911,7 @@ def test_password_change_rejects_the_pending_mfa_challenge(
 
 def test_pending_mfa_challenge_without_a_session_version_is_rejected(
         app, client, initial_data, test_admin_user):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     try:
         page = client.get('/login')
@@ -840,7 +964,7 @@ def test_basic_auth_cannot_skip_forced_mfa_enrollment(
             account = User.query.filter_by(username=test_admin_user).one()
             assert not account.otp_secret
 
-        secret = 'JBSWY3DPEHPK3PXP'
+        secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
         set_otp(app, test_admin_user, secret)
         allowed = client.get(
             '/api/v1/pdnsadmin/users',
@@ -887,7 +1011,7 @@ def test_forced_mfa_enrollment_does_not_leave_local_state_in_anonymous_session(
 
 def test_rejected_otp_attempts_are_shared_across_password_logins(
         app, client, initial_data, basic_auth_admin_headers, test_admin_user):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     wrong = {**basic_auth_admin_headers, 'X-OTP': '000000'}
     try:
@@ -977,7 +1101,7 @@ def _otp_failure_rows(app, username, after_id):
 
 def test_login_failures_record_the_counter_and_staggered_unlock(
         app, client, initial_data, test_admin_user):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp(app, test_admin_user, secret)
     try:
         with app.app_context():

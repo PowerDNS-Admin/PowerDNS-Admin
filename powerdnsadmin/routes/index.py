@@ -101,7 +101,9 @@ def login():
     # through the POST branch or return nothing.
     reading = request.method in ('GET', 'HEAD')
 
-    if request.args.get('restart'):
+    # Restarting is navigation, never a submission: a POST must not wipe the
+    # pending challenge it is trying to complete.
+    if reading and request.args.get('restart'):
         clear_pending_totp()
 
     pending_totp_user_id = session.get('pending_totp_user_id')

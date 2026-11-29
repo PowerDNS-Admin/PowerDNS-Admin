@@ -192,6 +192,9 @@ def test_self_user_response_has_an_explicit_safe_schema(
         'email',
         'role',
         'accounts',
+        # Enrollment-strength metadata only, never the secret itself; the
+        # flag exists so users and administrators can see legacy MFA.
+        'otp_secret_is_legacy',
     }
 
 

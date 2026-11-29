@@ -486,7 +486,7 @@ def test_web_operator_can_still_edit_a_basic_setting(
 
 def test_web_operator_cannot_disable_administrator_mfa(
         app, client, role_security_users, test_admin_user):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     set_otp_secret(app, test_admin_user, secret)
     try:
         login_with_password(
@@ -515,7 +515,7 @@ def test_web_operator_cannot_disable_administrator_mfa(
 
 def test_web_operator_cannot_remove_own_mfa_without_the_current_code(
         app, client, role_security_users):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     username = role_security_users['operator_username']
     login_with_password(
         client,
@@ -558,7 +558,7 @@ def test_web_operator_cannot_remove_own_mfa_without_the_current_code(
 
 def test_web_operator_can_disable_mfa_for_another_user(
         app, client, role_security_users):
-    secret = 'JBSWY3DPEHPK3PXP'
+    secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     username = role_security_users['target_username']
     set_otp_secret(app, username, secret)
     try:

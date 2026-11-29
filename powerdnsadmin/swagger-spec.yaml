@@ -1186,7 +1186,7 @@ paths:
                 description: Email address if user (must be unique)
               otp_secret:
                 type: string
-                description: OTP secret
+                description: OTP secret (base32; new values must decode to at least 112 bits)
               confirmed:
                 type: string
                 description: Confirmed status
@@ -1291,7 +1291,7 @@ paths:
                 description: Email address if user (must be unique)
               otp_secret:
                 type: string
-                description: OTP secret
+                description: OTP secret (base32; new values must decode to at least 112 bits)
               confirmed:
                 type: string
                 description: Confirmed status
@@ -2074,6 +2074,10 @@ definitions:
         type: string
         description: OTP secret
         readOnly: false
+      otp_secret_is_legacy:
+        type: boolean
+        description: Whether the enrolled TOTP secret is below the current recommended bit length
+        readOnly: true
       confirmed:
         type: boolean
         description: The confirmed status
@@ -2113,6 +2117,10 @@ definitions:
         type: string
         description: OTP secret
         readOnly: false
+      otp_secret_is_legacy:
+        type: boolean
+        description: Whether the enrolled TOTP secret is below the current recommended bit length
+        readOnly: true
       confirmed:
         type: boolean
         description: The confirmed status
