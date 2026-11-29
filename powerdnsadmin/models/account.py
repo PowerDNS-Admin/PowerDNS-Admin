@@ -64,7 +64,15 @@ class Account(db.Model):
         """
         Convert account_id to account_name
         """
-        account = Account.query.filter(Account.id == account_id).first()
+        if isinstance(account_id, str):
+            try:
+                account_id = int(account_id)
+            except ValueError:
+                return ''
+        if type(account_id) is not int or not 0 < account_id <= 2**31 - 1:
+            return ''
+
+        account = db.session.get(Account, account_id)
         if account is None:
             return ''
 
