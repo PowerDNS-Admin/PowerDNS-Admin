@@ -1,34 +1,62 @@
-import re
-import time
-import traceback
-import datetime
 import base64
+import datetime
+import re
 import string
-from zxcvbn import zxcvbn
-from flask import Blueprint, render_template, make_response, url_for, current_app, g, session, request, redirect, abort
-from flask_login import login_required, current_user
+import time
 
+from flask import (
+    Blueprint,
+    abort,
+    current_app,
+    g,
+    make_response,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from flask_login import current_user, login_required
+from zxcvbn import zxcvbn
+
+from ..lib import utils
+from ..lib.auth_throttle import (
+    THROTTLE_MESSAGE,
+    AuthenticationThrottled,
+    ThrottleStoreUnavailable,
+    active_retry_after,
+    authentication_source,
+    credentials_bounded,
+    record_malformed,
+)
+from ..lib.password_login import (
+    OTP_FAILURE_LIMIT,
+    OTP_FAILURE_MESSAGE,
+    clear_otp_failures,
+    otp_enrollment_confirmation_blocked,
+    otp_failure_state,
+    otp_failures_blocked,
+    otp_lock_message,
+    password_login_blocked,
+    register_otp_failure,
+)
+from ..models.base import db
+from ..models.setting import Setting
+from ..models.user import Anonymous, User
+from ..services.email import send_account_verification
+from ..services.token import confirm_token
 from . import oauth as oauth_routes
 from . import saml as saml_routes
 from .auth_session import (
-    authenticate_user, signin_history, clear_session, prepare_welcome_user,
-    record_otp_login_failure, record_two_factor_change, record_user_event)
+    authenticate_user,
+    clear_session,
+    prepare_welcome_user,
+    record_otp_login_failure,
+    record_two_factor_change,
+    record_user_event,
+    signin_history,
+)
 from .base import captcha, login_manager
-from ..lib import utils
-from ..lib.password_login import (
-    password_login_blocked, otp_failure_state, otp_failures_blocked,
-    otp_lock_message, register_otp_failure, clear_otp_failures,
-    otp_enrollment_confirmation_blocked, OTP_FAILURE_LIMIT,
-    OTP_FAILURE_MESSAGE)
-from ..lib.auth_throttle import (
-    THROTTLE_MESSAGE, AuthenticationThrottled, ThrottleStoreUnavailable,
-    active_retry_after,
-    authentication_source, credentials_bounded, record_malformed)
-from ..models.base import db
-from ..models.user import User, Anonymous
-from ..models.setting import Setting
-from ..services.token import confirm_token
-from ..services.email import send_account_verification
 
 index_bp = Blueprint('index',
                      __name__,
@@ -222,8 +250,8 @@ def login():
             raise
         except Exception as e:
             current_app.logger.error(
-                "Cannot authenticate user. Error: {}".format(e))
-            current_app.logger.debug(traceback.format_exc())
+                f"Cannot authenticate user. Error: {e}")
+            current_app.logger.debug("Authentication exception details", exc_info=True)
             return render_template('login.html',
                                    saml_enabled=SAML_ENABLED,
                                    error=e)
@@ -403,8 +431,8 @@ def logout():
     remote_user_logout_url = current_app.config.get('REMOTE_USER_LOGOUT_URL')
     if current_app.config.get('REMOTE_USER_ENABLED') and remote_user_logout_url:
         current_app.logger.debug(
-            'Redirecting remote user "{0}" to logout URL {1}'
-            .format(current_user.username, remote_user_logout_url))
+            f'Redirecting remote user "{current_user.username}" to logout URL {remote_user_logout_url}'
+            )
         # Warning: if REMOTE_USER environment variable is still set and not cleared by
         # some external module, not defining a custom logout URL will trigger a loop
         # that will just log the user back in right after logging out
@@ -574,7 +602,7 @@ def register():
                 result = user.create_local_user()
                 if result and result['status']:
                     record_user_event(
-                        'Created user {0}'.format(user.username),
+                        f'Created user {user.username}',
                         user.username,
                         user.username,
                     )
@@ -594,8 +622,7 @@ def register():
                 current_app.logger.exception(
                     'Unable to register local user %r', username)
                 return render_template('register.html', error=e, captcha_enable=CAPTCHA_ENABLE)
-        else:
-            return render_template('errors/404.html'), 404
+    abort(404)
 
 
 # Show welcome page on first login if otp_force is enabled
@@ -644,13 +671,13 @@ def confirm_email(token):
     if user.confirmed:
         # Already confirmed
         current_app.logger.info(
-            "User email {} already confirmed".format(email))
+            f"User email {email} already confirmed")
         return render_template('email_confirmation.html', status=2)
     else:
         # Confirm email is valid
         user.update_confirmed(confirmed=1)
         current_app.logger.info(
-            "User email {} confirmed successfully".format(email))
+            f"User email {email} confirmed successfully")
         return render_template('email_confirmation.html', status=1)
 
 
