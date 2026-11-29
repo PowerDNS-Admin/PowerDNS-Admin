@@ -25,6 +25,9 @@ OTP_FAILURE_MESSAGE = 'Too many authentication attempts. Please sign in again.'
 OTP_CONFIRMATION_MESSAGE = (
     'Enter the current authentication code to change two-factor authentication.'
 )
+OTP_ENROLLMENT_CONFIRMATION_MESSAGE = (
+    'Enter the authentication code generated for the new secret.'
+)
 
 
 def password_login_blocked(user, method, local_db_enabled, verify_user_email):
@@ -312,6 +315,24 @@ def otp_confirmation_blocked(user, otp_token):
     if not token.isdigit() or not user.verify_totp(token):
         register_otp_failure(user)
         return otp_failures_blocked(user) or OTP_CONFIRMATION_MESSAGE
+    clear_otp_failures(user)
+    return None
+
+
+def otp_enrollment_confirmation_blocked(user, otp_token):
+    """Return an error when a pending enrollment code is not accepted.
+
+    Enrollment confirmation uses the same account-level budget as sign-in and
+    MFA removal. A successful confirmation activates the secret atomically in
+    the user model; this helper only applies throttling and user-facing errors.
+    """
+    blocked = otp_failures_blocked(user)
+    if blocked:
+        return blocked
+    token = '' if otp_token is None else str(otp_token).strip()
+    if not token.isdigit() or not user.confirm_otp_enrollment(token):
+        register_otp_failure(user)
+        return otp_failures_blocked(user) or OTP_ENROLLMENT_CONFIRMATION_MESSAGE
     clear_otp_failures(user)
     return None
 

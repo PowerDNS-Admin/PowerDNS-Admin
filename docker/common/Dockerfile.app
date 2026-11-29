@@ -14,14 +14,14 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LANGUAGE=C.UTF-8 \
     FLASK_APP=powerdnsadmin/__init__.py \
-    PATH=/opt/venv/bin:${PATH} \
-    YARN_NODE_LINKER=node-modules
+    PATH=/opt/venv/bin:${PATH}
 
 # Compilers, headers, Node, and Yarn are build-time dependencies only. The
 # runtime stage below receives the completed venv and generated assets.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
+        ca-certificates \
         libffi-dev \
         libldap2-dev \
         libmariadb-dev-compat \
@@ -32,13 +32,13 @@ RUN apt-get update \
         libxmlsec1-dev \
         libxmlsec1-openssl \
         libxslt1-dev \
+        node-corepack \
         nodejs \
         npm \
         pkg-config \
         python3-dev \
         python3-pip \
         python3-venv \
-        yarnpkg \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -54,7 +54,8 @@ RUN python3 -m venv /opt/venv \
 
 COPY . /app
 
-RUN yarnpkg install --immutable --inline-builds \
+RUN corepack enable \
+    && yarn install --immutable --inline-builds \
     && rm -rf /app/powerdnsadmin/static/node_modules \
     && ln -s ../../node_modules /app/powerdnsadmin/static/node_modules \
     && PDA_ALLOW_INSECURE_SECRETS=1 SESSION_TYPE=filesystem \

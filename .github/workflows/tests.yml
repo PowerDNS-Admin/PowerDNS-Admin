@@ -101,7 +101,6 @@ jobs:
           PDA_ALLOW_INSECURE_SECRETS: "1"
           # Avoid requiring a live DB during asset compilation.
           SESSION_TYPE: filesystem
-          YARN_NODE_LINKER: node-modules
         run: |
           corepack enable
           yarn install --immutable --inline-builds
@@ -190,7 +189,6 @@ jobs:
           PDA_ALLOW_INSECURE_SECRETS: "1"
           # Avoid requiring a live DB during asset compilation.
           SESSION_TYPE: filesystem
-          YARN_NODE_LINKER: node-modules
         run: |
           corepack enable
           yarn install --immutable --inline-builds
@@ -296,7 +294,7 @@ jobs:
 
           while IFS= read -r changed_path; do
             case "${changed_path}" in
-              .github/*|deploy/*|docker/test/*|docs/*|.dockerignore|.gitattributes|.gitignore|.whitesource|.yarnrc|LICENSE|README.md|SECURITY.md)
+              .github/*|deploy/*|docker/test/*|docs/*|.dockerignore|.gitattributes|.gitignore|.whitesource|LICENSE|README.md|SECURITY.md)
                 ;;
               *)
                 ignored_only=false

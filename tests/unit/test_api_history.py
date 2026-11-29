@@ -33,7 +33,7 @@ def test_redact_for_audit_replaces_nested_credentials_without_mutating_input():
     payload = {
         'username': 'audit-target',
         'plain_text_password': 'SecretPassword123!',
-        'otp_secret': 'JBSWY3DPEHPK3PXP',
+        'otp_secret': 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP',
         'profile': {'password': 'nested-secret', 'email': 'a@example.com'},
     }
 
@@ -240,7 +240,7 @@ def test_failed_credentials_are_audited_without_the_secret(
 def test_create_user_body_is_stored_with_secrets_removed(
         app, initial_data, client, basic_auth_admin_headers):
     password = 'SecretPassword123!'
-    otp_secret = 'JBSWY3DPEHPK3PXP'
+    otp_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     response = client.post(
         '/api/v1/pdnsadmin/users',
         headers=basic_auth_admin_headers,
