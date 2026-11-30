@@ -314,26 +314,15 @@ def _zone_account_id():
     return account_id
 
 
-def _apply_creation_template(template, template_records, domain_name, domain_id):
-    record_data = []
-    for template_record in template_records:
-        record_row = {
-            'record_data': template_record.data,
-            'record_name': template_record.name,
-            'record_status': 'Active' if template_record.status else 'Disabled',
-            'record_ttl': template_record.ttl,
-            'record_type': template_record.type,
-            'comment_data': [{'content': template_record.comment, 'account': ''}]
-        }
-        record_data.append(record_row)
-    r = Record()
-    result = r.apply(domain_name, record_data)
+def _apply_creation_template(template_name, template_records, domain_name, domain_id):
+    # Record.apply can normalize the fields in-place for the target zone.
+    result = Record().apply(domain_name, [record.copy() for record in template_records])
     if result['status'] == 'ok':
         history = History(
-            msg=f'Applying template {template.name} to {domain_name} successfully.',
+            msg=f'Applying template {template_name} to {domain_name} successfully.',
             detail=json.dumps(normalize_history_detail({
                 'domain': domain_name,
-                'template': template.name,
+                'template': template_name,
                 'add_rrsets': result['data'][0]['rrsets'],
                 'del_rrsets': result['data'][1]['rrsets'],
             })),
@@ -342,7 +331,7 @@ def _apply_creation_template(template, template_records, domain_name, domain_id)
         history.add()
         return True
     History(
-        msg=f'Failed to apply template {template.name} to {domain_name}.',
+        msg=f'Failed to apply template {template_name} to {domain_name}.',
         detail=json.dumps(result),
         created_by=current_user.username,
     ).add()
@@ -359,12 +348,12 @@ def add():
     templates = DomainTemplate.query.all()
     form = request.form
 
-    def render_form(names=None, errors=(), created=()):
+    def render_form(names=None, errors=(), created=(), unconfirmed=()):
         return render_template(
             'domain_add.html', templates=templates, accounts=accounts,
             catalog_zones=catalog_zones, domain_override_toggle=elevated,
             create_form=form, zone_names=names or [''],
-            zone_errors=errors, created_zones=created,
+            zone_errors=errors, created_zones=created, unconfirmed_zones=unconfirmed,
         )
 
     if request.method == 'GET':
@@ -394,7 +383,7 @@ def add():
         name = to_idna(raw_name.strip().removesuffix('.'), 'encode').lower()
         try:
             origin = dns.name.from_text(name)
-            valid = origin != dns.name.root and not any(
+            valid = origin != dns.name.root and not name.endswith('.') and not any(
                 char.isspace() or char == '\\' or ord(char) < 32 or ord(char) == 127
                 for char in name
             )
@@ -412,15 +401,27 @@ def add():
     if errors:
         return render_form(raw_names, errors), 400
 
-    template_records = (
-        DomainTemplateRecord.query.filter_by(template_id=template.id).all() if template else []
-    )
+    template_name = template.name if template else None
+    template_records = []
+    if template:
+        template_records = [
+            {
+                'record_data': record.data,
+                'record_name': record.name,
+                'record_status': 'Active' if record.status else 'Disabled',
+                'record_ttl': record.ttl,
+                'record_type': record.type,
+                'record_comment': record.comment,
+            }
+            for record in DomainTemplateRecord.query.filter_by(template_id=template.id)
+        ]
     master_addresses = form.get('domain_master_address', '').replace(' ', '')
     master_ips = master_addresses.split(',') if domain_type == 'slave' and master_addresses else []
     account_name = Account().get_name_by_id(account_id)
     soa_edit_api = form.get('radio_type_soa_edit_api')
     created = []
     failed = []
+    unconfirmed = []
     for name, raw_name in names.items():
         try:
             # An earlier zone in this batch may now be a parent of this one.
@@ -435,11 +436,16 @@ def add():
             )
             if result['status'] != 'ok':
                 db.session.rollback()
-                errors.append(f"{raw_name}: {result['msg']}")
-                failed.append(raw_name)
+                message = result.get('msg')
+                # Domain.add forwards explicit API rejections and uses this
+                # generic message for exceptions during creation or sync.
+                if not message or message == 'Cannot add this zone.':
+                    unconfirmed.append(raw_name)
+                else:
+                    errors.append(f'{raw_name}: {message}')
+                    failed.append(raw_name)
                 continue
 
-            created.append(raw_name)
             zone = Domain.query.filter_by(name=name).one()
             db.session.add(DomainUser(zone.id, current_user.id))
             History(
@@ -453,15 +459,21 @@ def add():
                 domain_id=zone.id,
             ).add()
 
-            if template and not _apply_creation_template(template, template_records, name, zone.id):
+            created.append(raw_name)
+            if template_name is not None and not _apply_creation_template(
+                template_name, template_records, name, zone.id
+            ):
                 errors.append(f'{raw_name}: Zone created, but applying the template failed.')
         except Exception:
             db.session.rollback()
             current_app.logger.exception('Could not finish creating zone %s', name)
-            errors.append(f'{raw_name}: Could not confirm all changes. Check the dashboard before retrying.')
+            if raw_name in created:
+                errors.append(f'{raw_name}: Zone created, but applying the template could not be confirmed.')
+            else:
+                unconfirmed.append(raw_name)
 
-    if errors:
-        return render_form(failed, errors, created), 400
+    if errors or unconfirmed:
+        return render_form(failed, errors, created, unconfirmed), 400
     return redirect(url_for('dashboard.dashboard'))
 
 

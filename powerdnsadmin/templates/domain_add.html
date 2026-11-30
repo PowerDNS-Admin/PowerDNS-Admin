@@ -26,6 +26,12 @@
                                         Zones created: {{ created_zones | join(', ') }}
                                     </div>
                                 {% endif %}
+                                {% if unconfirmed_zones %}
+                                    <div class="alert alert-warning" role="alert">
+                                        Creation could not be confirmed for: {{ unconfirmed_zones | join(', ') }}.
+                                        Check PowerDNS and synchronize existing zones before retrying.
+                                    </div>
+                                {% endif %}
                                 {% if zone_errors %}
                                     <div class="alert alert-danger" role="alert">
                                         <ul class="mb-0">
