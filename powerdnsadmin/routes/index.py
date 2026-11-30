@@ -664,7 +664,7 @@ def welcome():
         record_two_factor_change(
             user.username, True, created_by=user.username)
         session.pop('welcome_user_id', None)
-        return redirect(url_for('index.index'))
+        return redirect(url_for('index.login'))
 
 
 @index_bp.route('/confirm/<token>', methods=['GET'])
