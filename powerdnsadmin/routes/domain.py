@@ -314,187 +314,155 @@ def _zone_account_id():
     return account_id
 
 
+def _apply_creation_template(template, template_records, domain_name, domain_id):
+    record_data = []
+    for template_record in template_records:
+        record_row = {
+            'record_data': template_record.data,
+            'record_name': template_record.name,
+            'record_status': 'Active' if template_record.status else 'Disabled',
+            'record_ttl': template_record.ttl,
+            'record_type': template_record.type,
+            'comment_data': [{'content': template_record.comment, 'account': ''}]
+        }
+        record_data.append(record_row)
+    r = Record()
+    result = r.apply(domain_name, record_data)
+    if result['status'] == 'ok':
+        history = History(
+            msg=f'Applying template {template.name} to {domain_name} successfully.',
+            detail=json.dumps(normalize_history_detail({
+                'domain': domain_name,
+                'template': template.name,
+                'add_rrsets': result['data'][0]['rrsets'],
+                'del_rrsets': result['data'][1]['rrsets'],
+            })),
+            created_by=current_user.username,
+            domain_id=domain_id)
+        history.add()
+        return True
+    History(
+        msg=f'Failed to apply template {template.name} to {domain_name}.',
+        detail=json.dumps(result),
+        created_by=current_user.username,
+    ).add()
+    return False
+
+
 @domain_bp.route('/add', methods=['GET', 'POST'])
 @login_required
 @can_create_domain
 def add():
+    elevated = current_user.role.name in {'Administrator', 'Operator'}
+    accounts = Account.query.order_by(Account.name).all() if elevated else current_user.get_accounts()
+    catalog_zones = Domain.query.filter_by(type='Producer').all() if elevated else []
     templates = DomainTemplate.query.all()
-    if request.method == 'POST':
-        account_id = _zone_account_id()
+    form = request.form
+
+    def render_form(names=None, errors=(), created=()):
+        return render_template(
+            'domain_add.html', templates=templates, accounts=accounts,
+            catalog_zones=catalog_zones, domain_override_toggle=elevated,
+            create_form=form, zone_names=names or [''],
+            zone_errors=errors, created_zones=created,
+        )
+
+    if request.method == 'GET':
+        return render_form()
+
+    account_id = _zone_account_id()
+    if not elevated and account_id not in {account.id for account in accounts}:
+        abort(400, description='Please use a valid Account')
+
+    raw_names = form.getlist('domain_name')
+    domain_type = form.get('radio_type')
+    catalog_name = form.get('catalog_name') or None
+    template_id = form.get('domain_template', '0')
+    template = next((item for item in templates if str(item.id) == template_id), None)
+    if domain_type not in {'native', 'primary', 'slave', 'producer'}:
+        return render_form(raw_names, ['Please select a valid zone type.']), 400
+    if catalog_name and catalog_name not in {zone.name for zone in catalog_zones}:
+        return render_form(raw_names, ['Please select a valid catalog zone.']), 400
+    if template_id != '0' and template is None:
+        return render_form(raw_names, ['Please select a valid zone template.']), 400
+
+    names = {}
+    errors = []
+    domain = Domain()
+    check_override = Setting().get('deny_domain_override') and not (elevated and form.get('domain_override'))
+    for raw_name in raw_names or ['']:
+        name = to_idna(raw_name.strip().removesuffix('.'), 'encode').lower()
         try:
-            domain_name = request.form.getlist('domain_name')[0]
-            domain_type = request.form.getlist('radio_type')[0]
-            domain_template = request.form.getlist('domain_template')[0]
-            soa_edit_api = request.form.getlist('radio_type_soa_edit_api')[0]
-            catalog_name = request.form.get('catalog_name') or None
-
-            if ' ' in domain_name or not domain_name or not domain_type:
-                return render_template(
-                    'errors/400.html',
-                    msg="Please enter a valid zone name"), 400
-
-            domain_name = domain_name.removesuffix('.')
-
-            # If User creates the domain, check some additional stuff
-            if current_user.role.name not in ['Administrator', 'Operator']:
-                # Get all the account_ids of the user
-                user_accounts_ids = current_user.get_accounts()
-                user_accounts_ids = [x.id for x in user_accounts_ids]
-                # User may not create domains without Account
-                if account_id not in user_accounts_ids:
-                    return render_template(
-                        'errors/400.html',
-                        msg="Please use a valid Account"), 400
-
-
-            #TODO: Validate ip addresses input
-
-            # Encode domain name into punycode (IDN)
-            try:
-                domain_name = to_idna(domain_name, 'encode')
-            except Exception:
-                current_app.logger.error(f"Cannot encode the zone name {domain_name}")
-                current_app.logger.debug("Zone operation exception details", exc_info=True)
-                return render_template(
-                    'errors/400.html',
-                    msg="Please enter a valid zone name"), 400
-
-            if domain_type == 'slave':
-                if request.form.getlist('domain_master_address'):
-                    domain_master_string = request.form.getlist(
-                        'domain_master_address')[0]
-                    domain_master_string = domain_master_string.replace(
-                        ' ', '')
-                    domain_master_ips = domain_master_string.split(',')
-            else:
-                domain_master_ips = []
-
-            account_name = Account().get_name_by_id(account_id)
-
-            d = Domain()
-
-            ### Test if a record same as the domain already exists in an upper level domain
-            if Setting().get('deny_domain_override'):
-
-                upper_domain = None
-                domain_override = False
-                domain_override_toggle = False
-
-                if current_user.role.name in ['Administrator', 'Operator']:
-                    domain_override = request.form.get('domain_override')
-                    domain_override_toggle = True
-
-
-                # If overriding box is not selected.
-                # False = Do not allow ovrriding, perform checks
-                # True = Allow overriding, do not perform checks
-                if not domain_override:
-                    upper_domain = d.is_overriding(domain_name)
-
-                if upper_domain:
-                    if current_user.role.name in ['Administrator', 'Operator']:
-                        accounts = Account.query.order_by(Account.name).all()
-                    else:
-                        accounts = current_user.get_accounts()
-                    
-                    msg = f'Zone already exists as a record under zone: {upper_domain}'
-                    
-                    return render_template('domain_add.html', 
-                                            domain_override_message=msg,
-                                            accounts=accounts,
-                                            domain_override_toggle=domain_override_toggle)
-           
-            result = d.add(domain_name=domain_name,
-                           domain_type=domain_type,
-                           soa_edit_api=soa_edit_api,
-                           domain_master_ips=domain_master_ips,
-                           account_name=account_name,
-                           catalog_name=catalog_name)
-            if result['status'] == 'ok':
-                domain_id = Domain().get_id_by_name(domain_name)
-                history = History(msg=f'Add zone {pretty_domain_name(domain_name)}',
-                                  detail = json.dumps({
-                                      'domain_type': domain_type,
-                                      'domain_master_ips': domain_master_ips,
-                                      'account_id': account_id
-                                  }),
-                                  created_by=current_user.username,
-                                  domain_id=domain_id)
-                history.add()
-
-                # grant user access to the domain
-                Domain(name=domain_name).grant_privileges([current_user.id])
-
-                # apply template if needed
-                if domain_template != '0':
-                    template = DomainTemplate.query.filter(
-                        DomainTemplate.id == domain_template).first()
-                    template_records = DomainTemplateRecord.query.filter(
-                        DomainTemplateRecord.template_id ==
-                        domain_template).all()
-                    record_data = []
-                    for template_record in template_records:
-                        record_row = {
-                            'record_data': template_record.data,
-                            'record_name': template_record.name,
-                            'record_status': 'Active' if template_record.status else 'Disabled',
-                            'record_ttl': template_record.ttl,
-                            'record_type': template_record.type,
-                            'comment_data': [{'content': template_record.comment, 'account': ''}]
-                        }
-                        record_data.append(record_row)
-                    r = Record()
-                    result = r.apply(domain_name, record_data)
-                    if result['status'] == 'ok':
-                        history = History(
-                            msg=f'Applying template {template.name} to {domain_name} successfully.',
-                                detail = json.dumps(normalize_history_detail({
-                                    'domain':
-                                    domain_name,
-                                    'template':
-                                    template.name,
-                                    'add_rrsets':
-                                    result['data'][0]['rrsets'],
-                                    'del_rrsets':
-                                    result['data'][1]['rrsets']
-                                })),
-                            created_by=current_user.username,
-                            domain_id=domain_id)
-                        history.add()
-                    else:
-                        history = History(
-                            msg=
-                            f'Failed to apply template {template.name} to {domain_name}.'
-                            ,
-                            detail = json.dumps(result),
-                            created_by=current_user.username)
-                        history.add()
-                return redirect(url_for('dashboard.dashboard'))
-            else:
-                return render_template('errors/400.html',
-                                       msg=result['msg']), 400
-        except Exception as e:
-            current_app.logger.error(f'Cannot add zone. Error: {e}')
-            current_app.logger.debug("Zone operation exception details", exc_info=True)
-            abort(500)
-
-    # Get
-    else:
-        domain_override_toggle = False
-        catalog_zones = []
-        # Admins and Operators can set to any account
-        if current_user.role.name in ['Administrator', 'Operator']:
-            accounts = Account.query.order_by(Account.name).all()
-            catalog_zones = Domain.query.filter(Domain.type == 'Producer').all()
-            domain_override_toggle = True
+            origin = dns.name.from_text(name)
+            valid = origin != dns.name.root and not any(
+                char.isspace() or char == '\\' or ord(char) < 32 or ord(char) == 127
+                for char in name
+            )
+        except (dns.exception.DNSException, UnicodeError, ValueError):
+            valid = False
+        if not valid:
+            errors.append(f'Enter a valid zone name for "{raw_name}".' if raw_name else 'Enter a zone name.')
+        elif name in names:
+            errors.append(f'{raw_name}: This name appears more than once.')
         else:
-            accounts = current_user.get_accounts()
-        return render_template('domain_add.html',
-                               templates=templates,
-                               accounts=accounts,
-                               catalog_zones=catalog_zones,
-                               domain_override_toggle=domain_override_toggle)
+            names[name] = raw_name
+            if check_override and (upper_domain := domain.is_overriding(name)):
+                errors.append(f'{raw_name}: Zone already exists as a record under zone: {upper_domain}.')
 
+    if errors:
+        return render_form(raw_names, errors), 400
+
+    template_records = (
+        DomainTemplateRecord.query.filter_by(template_id=template.id).all() if template else []
+    )
+    master_addresses = form.get('domain_master_address', '').replace(' ', '')
+    master_ips = master_addresses.split(',') if domain_type == 'slave' and master_addresses else []
+    account_name = Account().get_name_by_id(account_id)
+    soa_edit_api = form.get('radio_type_soa_edit_api')
+    created = []
+    failed = []
+    for name, raw_name in names.items():
+        try:
+            # An earlier zone in this batch may now be a parent of this one.
+            if created and check_override and (upper_domain := domain.is_overriding(name)):
+                errors.append(f'{raw_name}: Zone already exists as a record under zone: {upper_domain}.')
+                failed.append(raw_name)
+                continue
+
+            result = domain.add(
+                domain_name=name, domain_type=domain_type, soa_edit_api=soa_edit_api,
+                domain_master_ips=master_ips, account_name=account_name, catalog_name=catalog_name,
+            )
+            if result['status'] != 'ok':
+                db.session.rollback()
+                errors.append(f"{raw_name}: {result['msg']}")
+                failed.append(raw_name)
+                continue
+
+            created.append(raw_name)
+            zone = Domain.query.filter_by(name=name).one()
+            db.session.add(DomainUser(zone.id, current_user.id))
+            History(
+                msg=f'Add zone {pretty_domain_name(name)}',
+                detail=json.dumps({
+                    'domain_type': domain_type,
+                    'domain_master_ips': master_ips,
+                    'account_id': account_id,
+                }),
+                created_by=current_user.username,
+                domain_id=zone.id,
+            ).add()
+
+            if template and not _apply_creation_template(template, template_records, name, zone.id):
+                errors.append(f'{raw_name}: Zone created, but applying the template failed.')
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception('Could not finish creating zone %s', name)
+            errors.append(f'{raw_name}: Could not confirm all changes. Check the dashboard before retrying.')
+
+    if errors:
+        return render_form(failed, errors, created), 400
+    return redirect(url_for('dashboard.dashboard'))
 
 
 @domain_bp.route('/setting/<path:domain_name>/delete', methods=['POST'])

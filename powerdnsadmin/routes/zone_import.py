@@ -120,6 +120,8 @@ def import_zone():
     error = None
     status = 200
     try:
+        if len(form.getlist('domain_name')) != 1:
+            raise ValueError('A BIND zone file can be imported into one zone at a time.')
         text = _read_zone_file()
         settings = Setting()
         domain = Domain()

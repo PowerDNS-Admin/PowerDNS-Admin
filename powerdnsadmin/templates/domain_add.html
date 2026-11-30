@@ -5,7 +5,8 @@
 
 
 {% block content %}
-    {% set values = import_form | default({}) %}
+    {% set values = import_form | default(create_form | default({})) %}
+    {% set names = zone_names | default([values.get('domain_name', '')]) %}
     {% set zone_type = values.get('radio_type', 'native') %}
     {% set soa_edit = values.get('radio_type_soa_edit_api', 'DEFAULT') %}
     <section class="content">
@@ -20,12 +21,53 @@
                             </div>
                             <!-- /.card-header -->
                             <div class="card-body">
-                                <div class="mb-3">
-                                    <label for="domain_name">Zone Name</label>
-                                    <input type="text" class="form-control" name="domain_name" id="domain_name"
-                                           placeholder="Enter a valid zone name (required)" value="{{ values.get('domain_name', '') }}" required>
-                                    <div class="invalid-feedback">Please enter a valid zone name.</div>
+                                {% if created_zones %}
+                                    <div class="alert alert-success" role="status">
+                                        Zones created: {{ created_zones | join(', ') }}
+                                    </div>
+                                {% endif %}
+                                {% if zone_errors %}
+                                    <div class="alert alert-danger" role="alert">
+                                        <ul class="mb-0">
+                                            {% for error in zone_errors %}<li>{{ error }}</li>{% endfor %}
+                                        </ul>
+                                    </div>
+                                {% endif %}
+                                <div id="zone-names">
+                                    {% for name in names %}
+                                        <div class="mb-2" data-zone-name-row>
+                                            {% set input_id = 'domain_name' if loop.first else 'domain_name_' ~ loop.index %}
+                                            <label class="form-label" for="{{ input_id }}">Zone Name</label>
+                                            <div class="d-flex align-items-start gap-2">
+                                                <div class="flex-grow-1">
+                                                    <input type="text" class="form-control" name="domain_name" id="{{ input_id }}"
+                                                           placeholder="Enter a valid zone name (required)" value="{{ name }}" required>
+                                                    <div class="invalid-feedback">Please enter a valid zone name.</div>
+                                                </div>
+                                                {% if not loop.first %}
+                                                    <button type="button" class="btn btn-outline-secondary" data-remove-zone-name>Remove</button>
+                                                {% endif %}
+                                            </div>
+                                        </div>
+                                    {% endfor %}
                                 </div>
+                                <div class="mb-3">
+                                    <button type="button" id="add-zone-name" class="btn btn-link p-0"
+                                            {% if import_form is defined %}hidden{% endif %}>Add another zone name</button>
+                                </div>
+                                <template id="zone-name-template">
+                                    <div class="mb-2" data-zone-name-row>
+                                        <label class="form-label">Zone Name</label>
+                                        <div class="d-flex align-items-start gap-2">
+                                            <div class="flex-grow-1">
+                                                <input type="text" class="form-control" name="domain_name"
+                                                       placeholder="Enter a valid zone name (required)" required>
+                                                <div class="invalid-feedback">Please enter a valid zone name.</div>
+                                            </div>
+                                            <button type="button" class="btn btn-outline-secondary" data-remove-zone-name>Remove</button>
+                                        </div>
+                                    </div>
+                                </template>
                                 {% if domain_override_toggle == True %}
                                     <div class="form-check mb-3">
                                         <input type="checkbox" id="domain_override" name="domain_override"
@@ -86,7 +128,7 @@
                                     <select class="form-select" id="domain_template" name="domain_template">
                                         <option value="0">Zone defaults</option>
                                         {% for template in templates %}
-                                            <option value="{{ template.id }}">{{ template.name }}</option>
+                                            <option value="{{ template.id }}"{% if values.get('domain_template') == template.id|string %} selected{% endif %}>{{ template.name }}</option>
                                         {% endfor %}
                                         <option value="import"{% if import_form is defined %} selected{% else %} disabled{% endif %}>Import BIND zone file</option>
                                     </select>
@@ -143,7 +185,7 @@
                                 </button>
                                 <button type="submit" id="zone-create" title="Create Zone" class="btn btn-primary float-end"
                                         {% if import_form is defined %}hidden disabled{% endif %}>
-                                    <i class="fa-solid fa-save"></i>&nbsp;Create Zone
+                                    <i class="fa-solid fa-save"></i>&nbsp;<span id="zone-create-label">Create Zone</span>
                                 </button>
                                 <button type="submit" id="zone-import-preview" name="import_action" value="preview"
                                         formaction="{{ url_for('zone_import.import_zone') }}" class="btn btn-primary"
@@ -255,53 +297,43 @@
 
 {% block extrascripts %}
     <script>
+        const zoneNames = document.getElementById('zone-names');
+        const addZoneName = document.getElementById('add-zone-name');
+        const zoneNameTemplate = document.getElementById('zone-name-template');
+        let zoneNameIndex = zoneNames.children.length;
+
         function updateZoneForm() {
+            const bulk = zoneNames.children.length > 1;
             const importing = $('#domain_template').val() === 'import';
+            addZoneName.hidden = importing;
+            $('#domain_template option[value="import"]').prop('disabled', bulk);
+            $('#zone-create-label').text(bulk ? 'Create Zones' : 'Create Zone');
             $('#domain_master_address_div').toggle($('input[name=radio_type]:checked').val() === 'slave');
             $('#zone-import-fields').prop('hidden', !importing).find('input, textarea').prop('disabled', !importing);
             $('#zone-import-preview, #zone-import-create').prop({hidden: !importing, disabled: !importing});
             $('#zone-create').prop({hidden: importing, disabled: importing});
         }
 
-        $('#domain_template option[value="import"]').prop('disabled', false);
+        addZoneName.addEventListener('click', () => {
+            const row = zoneNameTemplate.content.cloneNode(true);
+            const input = row.querySelector('input');
+            input.id = 'domain_name_' + (++zoneNameIndex);
+            row.querySelector('label').htmlFor = input.id;
+            zoneNames.append(row);
+            updateZoneForm();
+            input.focus();
+        });
+
+        zoneNames.addEventListener('click', (event) => {
+            const remove = event.target.closest('[data-remove-zone-name]');
+            if (remove) {
+                remove.closest('[data-zone-name-row]').remove();
+                updateZoneForm();
+                addZoneName.focus();
+            }
+        });
+
         $('#domain_template, input[name=radio_type]').on('change', updateZoneForm);
         updateZoneForm();
     </script>
-{% endblock %}
-
-{% block modals %}
-    <script>
-        {% if domain_override_message %}
-            $(document.body).ready(function () {
-                var modal = $("#modal_warning");
-                var info = "{{ domain_override_message }}";
-                modal.find('.modal-body p').text(info);
-                showModal(modal);
-            });
-        {% endif %}
-    </script>
-
-    <div class="modal fade" id="modal_warning" tabindex="-1"
-         aria-labelledby="modal_warning_label" aria-hidden="true">
-        <div class="modal-dialog">
-            <div class="modal-content modal-sm">
-                <div class="modal-header alert-danger">
-                    <h4 class="modal-title" id="modal_warning_label">
-                        WARNING
-                    </h4>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"
-                            id="button_close_warn_modal"></button>
-                </div>
-                <div class="modal-body">
-                    <p></p>
-                </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-primary" data-bs-dismiss="modal"
-                            id="button_confirm_warn_modal">
-                        CLOSE
-                    </button>
-                </div>
-            </div>
-        </div>
-    </div>
 {% endblock %}
