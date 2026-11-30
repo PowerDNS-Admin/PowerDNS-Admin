@@ -56,7 +56,7 @@ from .auth_session import (
     record_user_event,
     signin_history,
 )
-from .base import captcha, login_manager
+from .base import captcha, local_login_target, login_manager
 
 index_bp = Blueprint('index',
                      __name__,
@@ -124,7 +124,8 @@ def login():
     SAML_ENABLED = current_app.config.get('SAML_ENABLED', False)
 
     if g.user is not None and current_user.is_authenticated:
-        return redirect(url_for('dashboard.dashboard'))
+        target = local_login_target(session.pop('next', None))
+        return redirect(target or url_for('dashboard.dashboard'))
 
     # Flask allows HEAD on a GET route. HEAD must render the page, not fall
     # through the POST branch or return nothing.
@@ -414,9 +415,13 @@ def checkForPDAEntries(Entitlements, urn_value):
 
 @index_bp.route('/logout')
 def logout():
+    target = local_login_target(request.args.get('next'))
     if current_app.config.get(
             'SAML_ENABLED'
     ) and 'samlSessionIndex' in session and current_app.config.get('SAML_LOGOUT'):
+        session.pop('next', None)
+        if target:
+            session['next'] = target
         return saml_routes.start_idp_logout()
 
     oidc_logout = None
@@ -425,6 +430,8 @@ def logout():
 
     # Clean cookies and flask session
     clear_session()
+    if target:
+        session['next'] = target
 
     # If remote user authentication is enabled and a logout URL is configured for it,
     # redirect users to that instead

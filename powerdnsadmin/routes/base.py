@@ -1,13 +1,12 @@
-import base64
+from urllib.parse import quote, unquote, urlsplit
 
-from flask import g, render_template, url_for, redirect, session, request, current_app
+from flask import current_app, g, redirect, render_template, request, session, url_for
 from flask_login import LoginManager, logout_user
 from flask_seasurf import SeaSurf
 from flask_session_captcha import FlaskSessionCaptcha
 
 from ..models.base import db
 from ..models.user import User
-
 
 captcha = FlaskSessionCaptcha()
 csrf = SeaSurf()
@@ -16,6 +15,31 @@ login_manager = LoginManager()
 
 def handle_bad_request(e):
     return render_template('errors/400.html', code=400, message=e), 400
+
+
+def local_login_target(target):
+    """Allow only an application-relative URL with an unambiguous path."""
+    if not target or not target.startswith('/') or any(
+        ord(char) <= 32 or ord(char) == 127 for char in target
+    ):
+        return None
+
+    if target.startswith('//'):
+        return None
+
+    parts = urlsplit(target)
+    path = unquote(parts.path)
+    if (
+        parts.netloc
+        or path.startswith('//')
+        or '\\' in path
+        or any(ord(char) < 32 or ord(char) == 127 for char in path)
+        or {'.', '..'}.intersection(path.split('/'))
+        or not path.startswith(request.script_root + '/')
+        or path in (url_for('index.login'), url_for('index.logout'))
+    ):
+        return None
+    return target
 
 
 def handle_unauthorized_access(e):
@@ -29,7 +53,13 @@ def handle_unauthorized_access(e):
         response.headers['Retry-After'] = str(throttled.retry_after)
         response.headers['Cache-Control'] = 'no-store'
         return response
-    session['next'] = request.script_root + request.path
+    if request.method == 'GET':
+        path = quote(request.script_root + request.path)
+        if request.query_string:
+            path += '?' + quote(request.query_string, safe="!$&'()*+,;=:@/?%[]")
+        target = local_login_target(path)
+        if target:
+            session['next'] = target
     return redirect(url_for('index.login'))
 
 
@@ -92,7 +122,7 @@ def load_if_valid(user, method, src_ip, trust_user = False):
         from ..lib.auth_throttle import ThrottleStoreUnavailable
         if isinstance(e, ThrottleStoreUnavailable):
             raise
-        current_app.logger.error('Error: {0}'.format(e))
+        current_app.logger.error(f'Error: {e}')
         return None
 
 
@@ -133,8 +163,8 @@ def login_via_authorization_header_or_remote_user(request):
         # a local user should have been created in the database, so we force a 'LOCAL' auth_method
         auth_method = 'LOCAL' if session_remote_user else current_app.config.get('REMOTE_AUTH_METHOD', 'LDAP') 
         current_app.logger.debug(
-            'REMOTE_USER environment variable found: attempting {0} authentication for username "{1}"'
-            .format(auth_method, remote_user))
+            f'REMOTE_USER environment variable found: attempting {auth_method} authentication for username "{remote_user}"'
+            )
         user = User(username=remote_user.strip())
         valid_remote_user = load_if_valid(user, method=auth_method, src_ip=request.remote_addr, trust_user=True)
         

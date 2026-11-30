@@ -127,8 +127,11 @@
                             }
                         },
 
-                        onTimeout: function (jTimeout) {
-                            window.location.replace("{{ url_for('index.logout') }}");
+                        onTimeout: function () {
+                            const logoutUrl = new URL({{ url_for('index.logout')|tojson }}, window.location.origin);
+                            const { pathname, search, hash } = window.location;
+                            logoutUrl.searchParams.set('next', pathname + search + hash);
+                            window.location.replace(logoutUrl);
                         },
 
                         onPriorCallback: function (jTimeout) {
