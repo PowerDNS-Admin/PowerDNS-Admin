@@ -171,24 +171,64 @@
         initializeDualList('#key_multi_domain', {itemName: 'zones'});
         initializeDualList('#key_multi_account', {itemName: 'accounts'});
         {% if plain_key %}
-            $(document.body).ready(function () {
-                var modal = $("#modal_show_key");
-                var info = "Please copy this key to a secure location. You will be unable to view it again once you close this window: {{ plain_key }}";
-                modal.find('.modal-body p').text(info);
-                modal.find('#button_key_confirm').click(redirect_modal);
-                modal.find('#button_close_modal').click(redirect_modal);
+            $(function () {
+                const token = {{ plain_key | tojson }};
+                const modal = document.getElementById('modal_show_key');
+                const field = document.getElementById('new-api-key');
+                const toggle = document.getElementById('toggle-api-key');
+                const copy = document.getElementById('copy-api-key');
+                const status = document.getElementById('api-key-copy-status');
+                let visible = false;
+
+                toggle.addEventListener('click', () => {
+                    visible = !visible;
+                    field.value = visible ? token : '*'.repeat(token.length);
+                    const label = visible ? 'Hide API key' : 'Show API key';
+                    toggle.setAttribute('aria-label', label);
+                    toggle.title = label;
+                    toggle.querySelector('i').classList.toggle('fa-eye', !visible);
+                    toggle.querySelector('i').classList.toggle('fa-eye-slash', visible);
+                });
+
+                copy.addEventListener('click', async () => {
+                    status.textContent = '';
+                    try {
+                        if (navigator.clipboard && window.isSecureContext) {
+                            await navigator.clipboard.writeText(token);
+                        } else {
+                            const selection = document.createElement('textarea');
+                            selection.value = token;
+                            selection.style.cssText = 'position:fixed;left:-9999px;';
+                            modal.append(selection);
+                            try {
+                                selection.focus();
+                                selection.select();
+                                if (!document.execCommand('copy')) {
+                                    throw new Error('Clipboard access unavailable');
+                                }
+                            } finally {
+                                selection.remove();
+                                copy.focus();
+                            }
+                        }
+                        status.textContent = 'API key copied to clipboard.';
+                    } catch (error) {
+                        status.textContent = 'Copy failed. Show the API key to copy it manually.';
+                    }
+                });
+
+                modal.addEventListener('hidden.bs.modal', () => {
+                    field.value = '*'.repeat(token.length);
+                    window.location.replace({{ url_for('admin.manage_keys') | tojson }});
+                });
                 showModal(modal);
             });
-
-            function redirect_modal() {
-                window.location.href = '{{ url_for('admin.manage_keys') }}';
-                hideModal('#modal_show_key');
-            }
         {% endif %}
     </script>
 {% endblock %}
 
 {% block modals %}
+    {% if plain_key %}
     <div class="modal fade" id="modal_show_key" tabindex="-1"
          aria-labelledby="modal_show_key_label" aria-hidden="true">
         <div class="modal-dialog">
@@ -199,16 +239,30 @@
                             id="button_close_modal"></button>
                 </div>
                 <div class="modal-body">
-                    <p></p>
+                    <p>Copy this key to a secure location. You will be unable to view it again after closing this window.</p>
+                    <div class="input-group">
+                        <input type="text" class="form-control font-monospace" id="new-api-key"
+                               aria-label="New API key" value="{{ '*' * (plain_key | length) }}" readonly>
+                        <button type="button" class="btn btn-outline-secondary" id="toggle-api-key"
+                                aria-label="Show API key" title="Show API key" aria-controls="new-api-key">
+                            <i class="fa-solid fa-eye" aria-hidden="true"></i>
+                        </button>
+                        <button type="button" class="btn btn-outline-secondary" id="copy-api-key"
+                                aria-label="Copy to clipboard" title="Copy to clipboard">
+                            <i class="fa-solid fa-copy" aria-hidden="true"></i>
+                        </button>
+                    </div>
+                    <div class="form-text" id="api-key-copy-status" role="status"></div>
                 </div>
                 <div class="modal-footer">
-                    <button type="button" class="btn btn-primary" id="button_key_confirm">
+                    <button type="button" class="btn btn-primary" data-bs-dismiss="modal" id="button_key_confirm">
                         Confirm
                     </button>
                 </div>
             </div>
         </div>
     </div>
+    {% endif %}
     <div class="modal fade" id="modal_warning" tabindex="-1"
          aria-labelledby="modal_warning_label" aria-hidden="true">
         <div class="modal-dialog">
