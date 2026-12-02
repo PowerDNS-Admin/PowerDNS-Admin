@@ -61,7 +61,7 @@ def profile_otp_post(client, token, enable_otp, otp_token=None):
 def enabled_history_count(app, username):
     return History.query.filter(
         History.msg.like(
-            'Two factor authentication enabled for user {0}%'.format(username))
+            f'Two factor authentication enabled for user {username}%')
     ).count()
 
 
@@ -243,7 +243,8 @@ def test_forced_enrollment_is_inactive_until_welcome_confirmation(
     clear_otp(app, test_admin_user)
 
     try:
-        login_page = client.get('/login')
+        target = '/dashboard/v2/?from=direct-link'
+        login_page = client.get(target, follow_redirects=True)
         password_response = client.post(
             '/login',
             data={
@@ -281,9 +282,8 @@ def test_forced_enrollment_is_inactive_until_welcome_confirmation(
             assert not account.otp_pending_secret
             assert account.otp_last_used == current_time // 30
 
-        unauthenticated_client = app.test_client()
-        login_page = unauthenticated_client.get('/login')
-        challenge = unauthenticated_client.post(
+        login_page = client.get(confirmed.headers['Location'], follow_redirects=True)
+        challenge = client.post(
             '/login',
             data={
                 'username': app.config['TEST_ADMIN_USER'],
@@ -295,7 +295,7 @@ def test_forced_enrollment_is_inactive_until_welcome_confirmation(
         assert challenge.status_code == 200
         assert b'name="otptoken"' in challenge.data
 
-        completed = unauthenticated_client.post(
+        completed = client.post(
             '/login',
             data={
                 'otptoken': pyotp.TOTP(pending_secret).at(current_time + 30),
@@ -303,6 +303,7 @@ def test_forced_enrollment_is_inactive_until_welcome_confirmation(
             },
         )
         assert completed.status_code == 302
+        assert client.get(completed.headers['Location']).headers['Location'] == target
     finally:
         clear_otp(app, test_admin_user)
         with app.app_context():

@@ -1,15 +1,29 @@
 from urllib.parse import urlsplit
 
-from flask import Blueprint, render_template, make_response, url_for, current_app, session, request, redirect, abort
+from flask import (
+    Blueprint,
+    abort,
+    current_app,
+    make_response,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
 
+from ..models.history import History
+from ..models.user import User
+from ..services.identity_provisioning import (
+    demote_to_user,
+    handle_account,
+    record_user_creation,
+    uplift_to_admin,
+    uplift_to_operator,
+)
+from ..services.saml import SAML
 from .auth_session import authenticate_user, clear_session
 from .base import csrf
-from ..models.user import User
-from ..models.history import History
-from ..services.identity_provisioning import (
-    record_user_creation, handle_account, uplift_to_admin,
-    uplift_to_operator, demote_to_user)
-from ..services.saml import SAML
 
 saml_bp = Blueprint('saml',
                     __name__,
@@ -228,20 +242,16 @@ def saml_authorized():
             saml_accounts = set(saml_accounts)
             for account in saml_accounts - user_accounts:
                 account.add_user(user)
-                history = History(msg='Adding {0} to account {1}'.format(
-                    user.username, account.name),
+                history = History(msg=f'Adding {user.username} to account {account.name}',
                     created_by='SAML Assertion')
                 history.add()
             for account in user_accounts - saml_accounts:
                 account.remove_user(user)
-                history = History(msg='Removing {0} from account {1}'.format(
-                    user.username, account.name),
+                history = History(msg=f'Removing {user.username} from account {account.name}',
                     created_by='SAML Assertion')
                 history.add()
         if admin_attribute_name and 'true' in session['samlUserdata'].get(
-                admin_attribute_name, []):
-            uplift_to_admin(user, audit_actor='SAML Assertion')
-        elif admin_group_name in user_groups:
+                admin_attribute_name, []) or admin_group_name in user_groups:
             uplift_to_admin(user, audit_actor='SAML Assertion')
         elif operator_group_name in user_groups:
             uplift_to_operator(user, audit_actor='SAML Assertion')
@@ -277,7 +287,10 @@ def saml_logout():
     url = auth.process_slo()
     errors = auth.get_errors()
     if len(errors) == 0:
+        target = session.get('next')
         clear_session()
+        if target:
+            session['next'] = target
         if url is not None:
             return redirect(url)
         elif current_app.config.get('SAML_LOGOUT_URL') is not None:

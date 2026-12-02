@@ -40,7 +40,8 @@ def test_head_login_returns_the_login_page(client, initial_data):
 
 def test_login_only_prompts_for_otp_when_user_has_totp_configured(
         app, client, initial_data, test_admin_user, monkeypatch):
-    login_page = client.get('/login')
+    target = '/dashboard/v2/?search=example%2Eorg&view=zones'
+    login_page = client.get(target, follow_redirects=True)
     assert b'name="otptoken"' not in login_page.data
 
     # New enrollments are 32 characters (160 bits) since pyotp 2.12.
@@ -79,6 +80,8 @@ def test_login_only_prompts_for_otp_when_user_has_totp_configured(
 
         assert otp_response.status_code == 302
         assert otp_response.headers['Location'].endswith('/login')
+        assert client.get('/login').headers['Location'] == target
+        assert client.get('/login').headers['Location'] == '/dashboard/'
 
         client.get('/logout')
         replay_login_page = client.get('/login')
@@ -292,6 +295,36 @@ def test_successful_login_rotates_session_and_remains_valid_for_dashboard_v2(
     dashboard_response = client.get('/dashboard/v2/')
     assert dashboard_response.status_code == 200
     assert b'login-card-body' not in dashboard_response.data
+
+
+@pytest.mark.parametrize(
+    ('target', 'expected'),
+    [
+        ('/dashboard/v2/?search=example%2Eorg#zones', '/dashboard/v2/?search=example%2Eorg#zones'),
+        ('https://example.org/', '/dashboard/'),
+        ('//example.org/', '/dashboard/'),
+        ('/%2Fexample.org/', '/dashboard/'),
+        ('/login', '/dashboard/'),
+    ],
+)
+def test_login_after_timeout_only_restores_local_destination(
+        app, client, initial_data, test_admin_user, target, expected):
+    def sign_in(login_page):
+        return client.post('/login', data={
+            'username': test_admin_user,
+            'password': app.config['TEST_ADMIN_PASSWORD'],
+            '_csrf_token': csrf_token(login_page),
+        })
+
+    assert sign_in(client.get('/login')).status_code == 302
+    assert client.get('/dashboard/').status_code == 200
+    logout = client.get('/logout', query_string={'next': target})
+    assert logout.headers['Location'] == '/login'
+
+    login_page = client.get(logout.headers['Location'])
+    assert login_page.status_code == 200
+    response = sign_in(login_page)
+    assert client.get(response.headers['Location']).headers['Location'] == expected
 
 
 def test_expired_login_csrf_clears_authentication_and_returns_fresh_form(
