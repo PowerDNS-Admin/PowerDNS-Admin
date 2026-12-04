@@ -1428,7 +1428,15 @@ def api_server_forward():
 def api_server_config_forward(server_id):
     if g.apikey.role.name == 'Administrator':
         resp = helper.forward_request()
-        return resp.content, resp.status_code, resp.headers.items()
+        if request.method == 'HEAD':
+            return jsonify(), resp.status_code
+        try:
+            server = json.loads(resp.content)
+        except ValueError:
+            return jsonify(error='Invalid PowerDNS server response'), 502
+        if not isinstance(server, dict):
+            return jsonify(error='Invalid PowerDNS server response'), 502
+        return jsonify(server), resp.status_code
 
     if server_id != 'localhost':
         abort(404)

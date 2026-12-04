@@ -489,7 +489,24 @@ def test_administrator_apikey_can_read_server_metadata(
     )
 
     assert response.status_code == 200
-    assert response.get_data(as_text=True) == '{"id":"localhost"}'
+    assert response.is_json
+    assert response.get_json() == {'id': 'localhost'}
+
+
+def test_administrator_server_metadata_rejects_non_json(
+        client, api_security_data, monkeypatch):
+    upstream = ForwardResponse(content=b'<html>Unexpected upstream response</html>')
+    upstream.headers['Content-Type'] = 'text/html'
+    monkeypatch.setattr('powerdnsadmin.routes.api.helper.forward_request', lambda: upstream)
+
+    response = client.get(
+        '/api/v1/servers/localhost',
+        headers=api_security_data['administrator_key_headers'],
+    )
+
+    assert response.status_code == 502
+    assert response.is_json
+    assert response.get_json() == {'error': 'Invalid PowerDNS server response'}
 
 
 def test_user_apikey_cannot_access_another_tenants_zone_subpath(
