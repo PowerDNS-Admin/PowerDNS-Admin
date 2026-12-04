@@ -53,6 +53,10 @@ Enable OpenID Connect OAuth option.
 * Token URL, <oidc_provider_link>/token 
 * Authorize URL, <oidc_provider_link>/auth
 * Metadata URL, <oidc_provider_link>/.well-known/openid-configuration
+* Enable PKCE (S256), optional and disabled by default. Enable it when your
+  OIDC provider supports or requires PKCE with S256. This works with both
+  discovery and manually configured URLs. Restart PowerDNS-Admin after saving
+  so it reloads the OIDC client, and start a fresh sign-in.
 * Logout URL fallback, <oidc_provider_link>/logout. This is optional when the
   provider metadata publishes `end_session_endpoint`.
 

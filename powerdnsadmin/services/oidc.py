@@ -1,9 +1,15 @@
+import logging
 from collections.abc import Mapping
 
 from flask import session
 
-from .base import authlib_oauth_client
 from ..models.setting import Setting
+from .base import authlib_oauth_client
+
+# Authlib 1.9 logs the PKCE verifier at DEBUG. Keep it out of application logs.
+logging.getLogger('authlib.integrations.base_client.sync_app').addFilter(
+    lambda record: not record.getMessage().startswith('Using code_verifier:')
+)
 
 
 def _ensure_openid_scope(configured_scope):
@@ -81,6 +87,9 @@ def oidc_oauth():
         'fetch_token': fetch_oidc_token,
         'update_token': update_token
     }
+
+    if Setting().get('oidc_oauth_pkce_enabled'):
+        authlib_params['client_kwargs']['code_challenge_method'] = 'S256'
 
     auto_configure = Setting().get('oidc_oauth_auto_configure')
     server_metadata_url = Setting().get('oidc_oauth_metadata_url')

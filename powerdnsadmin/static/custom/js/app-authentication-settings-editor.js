@@ -96,6 +96,7 @@ let AuthenticationSettingsModel = function (user_data, api_url, csrf_token, sele
         oidc_oauth_scope: '',
         oidc_oauth_api_url: '',
         oidc_oauth_auto_configure: true,
+        oidc_oauth_pkce_enabled: false,
         oidc_oauth_metadata_url: '',
         oidc_oauth_token_url: '',
         oidc_oauth_authorize_url: '',
