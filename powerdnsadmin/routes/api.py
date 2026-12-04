@@ -1415,18 +1415,37 @@ def api_get_zones(server_id):
 
 @api_bp.route('/servers', methods=['GET'])
 @apikey_auth
-@apikey_is_admin
 def api_server_forward():
+    if g.apikey.role.name != 'Administrator':
+        # Terraform probes this endpoint to detect API v1.
+        return jsonify([{'id': 'localhost'}])
     resp = helper.forward_request()
     return resp.content, resp.status_code, resp.headers.items()
 
 
 @api_bp.route('/servers/<string:server_id>', methods=['GET'])
 @apikey_auth
-@apikey_is_admin
 def api_server_config_forward(server_id):
+    if g.apikey.role.name == 'Administrator':
+        resp = helper.forward_request()
+        return resp.content, resp.status_code, resp.headers.items()
+
+    if server_id != 'localhost':
+        abort(404)
+    if request.method == 'HEAD':
+        return '', 200
+
+    # Scoped keys only need the version for provider compatibility checks.
     resp = helper.forward_request()
-    return resp.content, resp.status_code, resp.headers.items()
+    if resp.status_code != 200:
+        abort(502)
+    try:
+        version = json.loads(resp.content)['version']
+    except (ValueError, KeyError, TypeError):
+        abort(502)
+    if not isinstance(version, str) or not version:
+        abort(502)
+    return jsonify(id='localhost', version=version)
 
 
 # The endpoint to synchronize Domains in background
