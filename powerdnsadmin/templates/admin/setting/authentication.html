@@ -1344,6 +1344,13 @@
                                                                 <span class="help-block with-errors"></span>
                                                             </div>
                                                             <div class="form-check mb-3">
+                                                                <input type="checkbox" class="form-check-input"
+                                                                       id="oidc_oauth_pkce_enabled" name="oidc_oauth_pkce_enabled"
+                                                                       data-bind="enable: oidc_oauth_enabled, checked: oidc_oauth_pkce_enabled">
+                                                                <label class="form-check-label" for="oidc_oauth_pkce_enabled">Enable PKCE (S256)</label>
+                                                                <div class="form-text">Enable this option if your OIDC provider supports S256.</div>
+                                                            </div>
+                                                            <div class="form-check mb-3">
                                                                 <input type="checkbox"
                                                                        id="oidc_oauth_auto_configure"
                                                                        name="oidc_oauth_auto_configure"
