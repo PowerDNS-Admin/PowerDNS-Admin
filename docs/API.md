@@ -130,8 +130,9 @@ Example response (save `plain_key` securely):
 }
 ```
 
-Administrator API keys are required for server metadata endpoints such as
-`/servers` and `/servers/{server_id}`:
+Terraform can discover the API and PowerDNS versions with a scoped API key.
+`GET /servers` returns the localhost ID, and `GET /servers/localhost` returns its
+ID and version. Full server metadata and configuration require an Administrator API key.
 
 Getting powerdns configuration (Administrator Key is needed):
 

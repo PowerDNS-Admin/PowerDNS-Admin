@@ -37,7 +37,9 @@ paths:
       security:
         - APIKeyHeader: []
       summary: List all servers
-      description: Requires an API key with the Administrator role.
+      description: |
+        An Administrator key receives the full server list. Other valid API
+        keys receive the localhost ID for API version discovery.
       operationId: listServers
       tags:
         - servers
@@ -49,7 +51,7 @@ paths:
             items:
               $ref: '#/definitions/Server'
         '401':
-          description: Missing, invalid, or non-Administrator API key
+          description: Missing or invalid API key
           schema:
             $ref: '#/definitions/Error'
 
@@ -79,7 +81,9 @@ paths:
       security:
         - APIKeyHeader: []
       summary: List a server
-      description: Requires an API key with the Administrator role.
+      description: |
+        An Administrator key receives full server details. Other valid API
+        keys can retrieve only the ID and PowerDNS version of localhost.
       operationId: listServer
       tags:
         - servers
@@ -95,7 +99,11 @@ paths:
           schema:
             $ref: '#/definitions/Server'
         '401':
-          description: Missing, invalid, or non-Administrator API key
+          description: Missing or invalid API key
+          schema:
+            $ref: '#/definitions/Error'
+        '404':
+          description: The requested server is unavailable for this API key
           schema:
             $ref: '#/definitions/Error'
 
