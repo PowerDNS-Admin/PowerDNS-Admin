@@ -1,4 +1,4 @@
-Authlib==1.9.10
+Authlib==1.9.11
 Flask-Assets==2.1.0
 Flask-Login==0.6.3
 Flask-Mail==0.10.0
@@ -25,7 +25,7 @@ lima==0.5
 lxml==6.2.1
 mysqlclient==2.3.2
 pyasn1==0.6.5
-pyotp==2.12.2
+pyotp==2.12.4
 python-ldap==3.4.8
 python3-saml==1.16.0
 pytimeparse==1.1.10
