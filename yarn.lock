@@ -71,10 +71,17 @@ __metadata:
   languageName: node
   linkType: hard
 
-"jquery@npm:>=1.7.1 <4.0.0, jquery@npm:^3.8.0":
+"jquery@npm:>=1.7.1 <4.0.0":
   version: 3.8.0
   resolution: "jquery@npm:3.8.0"
   checksum: 10c0/e9e8b764042dd19adcfadb311b01d4d77a8c0094b70fd54c9310ed692d6aad0b5ffd1ad3759a8b453117c57327f33a15829b66dbff37c9ed446d8c06e1169cb0
+  languageName: node
+  linkType: hard
+
+"jquery@npm:^4.1.0":
+  version: 4.1.0
+  resolution: "jquery@npm:4.1.0"
+  checksum: 10c0/e4fff455c4f604b64594e14b75ceeb89647bdcc79def4cbaa1d6089d9ae81bdcef6f4dab5a795a196939926e2b81e3fb0a7cd762c736ab4aaddaa308ed6a99d6
   languageName: node
   linkType: hard
 
@@ -105,7 +112,7 @@ __metadata:
     datatables.net: "npm:3.1.6"
     datatables.net-bs5: "npm:3.1.6"
     datatables.net-plugins: "npm:3.1.5"
-    jquery: "npm:^3.8.0"
+    jquery: "npm:^4.1.0"
     jquery-validation: "npm:^1.19.5"
     jtimeout: "npm:^3.2.0"
     knockout: "npm:^3.5.1"
