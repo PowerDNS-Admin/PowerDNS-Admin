@@ -19,12 +19,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"admin-lte@npm:4.10.4":
-  version: 4.10.4
-  resolution: "admin-lte@npm:4.10.4"
+"admin-lte@npm:4.10.5":
+  version: 4.10.5
+  resolution: "admin-lte@npm:4.10.5"
   peerDependencies:
     bootstrap: ^5.3.8
-  checksum: 10c0/f42216d55cb3bb04dd875c5262a96e225ce24fb0249368d0166ae50dea7194e44a27c4191e1c8c390c470cb1a0b056b2c7b2716004ad6f8dfc0360078016c14a
+  checksum: 10c0/caa7e7a0865f1bfd55b5b59d1313e341e699616313b477f8fe73adffa4e48304c83bd845a5e3317dc43df03af5f8efad1d112208f1e5d6160c6adfa63ec224aa
   languageName: node
   linkType: hard
 
@@ -37,25 +37,32 @@ __metadata:
   languageName: node
   linkType: hard
 
-"datatables.net-bs5@npm:3.1.6":
-  version: 3.1.6
-  resolution: "datatables.net-bs5@npm:3.1.6"
+"datatables.net-bs5@npm:3.1.8":
+  version: 3.1.8
+  resolution: "datatables.net-bs5@npm:3.1.8"
   dependencies:
-    datatables.net: "npm:3.1.6"
-  checksum: 10c0/184112bd75158cc6cb9e8b5ea708dc3e74bc72ebfb63164d0f09d07bf10208673cf137ae00a9e4e26abc5ee0131cfbda3407335f0a8ce1ae9883db1864ad3179
+    datatables.net: "npm:3.1.8"
+  checksum: 10c0/af355fdfcf59a21a886f056a86493a3f34c0510163e5e15bc575af4d2619830a58ec2036bce87092d4464949f12689ff7040eed8bd063ba03b1150859dda46c6
   languageName: node
   linkType: hard
 
-"datatables.net-plugins@npm:3.1.5":
-  version: 3.1.5
-  resolution: "datatables.net-plugins@npm:3.1.5"
+"datatables.net-plugins@npm:3.1.8":
+  version: 3.1.8
+  resolution: "datatables.net-plugins@npm:3.1.8"
   dependencies:
     datatables.net: "npm:^3"
-  checksum: 10c0/6e80e0be8325cf0104855855ffb34afac43e271b87ecb6afc2cfc27a9159219b71ced4fd244fbf778f47f40e96b5bb1670fcd2eb855cbc90730d1b3d46d882aa
+  checksum: 10c0/583b6070865185582c55e38ef5684be12065a746fcd758e601fcb7883878b2f2ea121a59a4cc9d196de8d62020a8149aa0fae310ac35cf37cd4f0be393f6f30f
   languageName: node
   linkType: hard
 
-"datatables.net@npm:3.1.6, datatables.net@npm:^3":
+"datatables.net@npm:3.1.8":
+  version: 3.1.8
+  resolution: "datatables.net@npm:3.1.8"
+  checksum: 10c0/1d0cd5a14745f6767b96ab2540e1e46f4425f0c1b38d9a9fcb95fac933ab34dc75cda1528566fd0a22dd5471fbef07a3bfac0e9ce48c69b5fccdf39f29d6075f
+  languageName: node
+  linkType: hard
+
+"datatables.net@npm:^3":
   version: 3.1.6
   resolution: "datatables.net@npm:3.1.6"
   checksum: 10c0/7af16791886d3d4344f51d7202167acf7ebe8c75358f20762861eb6b871ddfdf8dc4557c242944697ff947ec527161b2db6b8f1fc870f2e914891005e507c383
@@ -100,11 +107,11 @@ __metadata:
   dependencies:
     "@fortawesome/fontawesome-free": "npm:7.3.1"
     "@popperjs/core": "npm:2.11.8"
-    admin-lte: "npm:4.10.4"
+    admin-lte: "npm:4.10.5"
     bootstrap: "npm:5.3.9"
-    datatables.net: "npm:3.1.6"
-    datatables.net-bs5: "npm:3.1.6"
-    datatables.net-plugins: "npm:3.1.5"
+    datatables.net: "npm:3.1.8"
+    datatables.net-bs5: "npm:3.1.8"
+    datatables.net-plugins: "npm:3.1.8"
     jquery: "npm:^3.8.0"
     jquery-validation: "npm:^1.19.5"
     jtimeout: "npm:^3.2.0"
