@@ -1,8 +1,11 @@
 import re
 
 import pyotp
+import pytest
 
+from powerdnsadmin.lib.totp import LegacyTOTP
 from powerdnsadmin.models.base import db
+from powerdnsadmin.models.setting import Setting
 from powerdnsadmin.models.user import User
 
 
@@ -29,13 +32,19 @@ def test_login_page_does_not_refresh_an_idle_session(
     assert b'http-equiv="refresh"' not in login_page.data.lower()
 
 
+def test_head_login_returns_the_login_page(client, initial_data):
+    response = client.head('/login')
+
+    assert response.status_code == 200
+
+
 def test_login_only_prompts_for_otp_when_user_has_totp_configured(
         app, client, initial_data, test_admin_user, monkeypatch):
     login_page = client.get('/login')
     assert b'name="otptoken"' not in login_page.data
 
-    # Production secrets are 16 characters (the width of User.otp_secret).
-    otp_secret = 'JBSWY3DPEHPK3PXP'
+    # New enrollments are 32 characters (160 bits) since pyotp 2.12.
+    otp_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     current_time = 2_000_000_000
     monkeypatch.setattr(
         'powerdnsadmin.models.user.time.time', lambda: current_time)
@@ -117,7 +126,7 @@ def test_login_only_prompts_for_otp_when_user_has_totp_configured(
 
 def test_login_accepts_totp_token_from_an_adjacent_time_step(
         app, client, initial_data, test_admin_user, monkeypatch):
-    otp_secret = 'JBSWY3DPEHPK3PXP'
+    otp_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
     current_time = 2_000_000_000
     monkeypatch.setattr(
         'powerdnsadmin.models.user.time.time', lambda: current_time)
@@ -145,6 +154,108 @@ def test_login_accepts_totp_token_from_an_adjacent_time_step(
             '/login',
             data={
                 'otptoken': drifted_token,
+                '_csrf_token': csrf_token(password_response),
+            },
+        )
+
+        assert otp_response.status_code == 302
+        assert otp_response.headers['Location'].endswith('/login')
+    finally:
+        with app.app_context():
+            administrator = User.query.filter_by(
+                username=test_admin_user).one()
+            administrator.otp_secret = ''
+            administrator.otp_last_used = None
+            db.session.commit()
+
+
+def test_restart_query_parameter_cannot_break_the_otp_challenge(
+        app, client, initial_data, test_admin_user, monkeypatch):
+    # "Sign in as a different user" lands the browser on /login?restart=1.
+    # With an empty form action the query string is inherited by every
+    # submission, so the OTP POST used to hit the restart wipe before the
+    # code was ever checked, and the pending sign-in was lost.
+    otp_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
+    current_time = 2_000_000_000
+    monkeypatch.setattr(
+        'powerdnsadmin.models.user.time.time', lambda: current_time)
+    with app.app_context():
+        administrator = User.query.filter_by(username=test_admin_user).one()
+        administrator.otp_secret = otp_secret
+        db.session.commit()
+
+    try:
+        login_page = client.get('/login?restart=1')
+        assert login_page.status_code == 200
+        # The form must submit to the plain login URL so query parameters
+        # never leak into credential submissions.
+        assert b'action="/login"' in login_page.data
+
+        password_response = client.post(
+            '/login?restart=1',
+            data={
+                'username': app.config['TEST_ADMIN_USER'],
+                'password': app.config['TEST_ADMIN_PASSWORD'],
+                'auth_method': 'LOCAL',
+                '_csrf_token': csrf_token(login_page),
+            },
+        )
+        assert password_response.status_code == 200
+        assert b'name="otptoken"' in password_response.data
+
+        otp_token = pyotp.TOTP(otp_secret).at(current_time)
+        otp_response = client.post(
+            '/login?restart=1',
+            data={
+                'otptoken': otp_token,
+                '_csrf_token': csrf_token(password_response),
+            },
+        )
+
+        assert otp_response.status_code == 302
+        assert otp_response.headers['Location'].endswith('/login')
+    finally:
+        with app.app_context():
+            administrator = User.query.filter_by(
+                username=test_admin_user).one()
+            administrator.otp_secret = ''
+            administrator.otp_last_used = None
+            db.session.commit()
+
+
+def test_login_accepts_a_legacy_short_totp_secret(
+        app, client, initial_data, test_admin_user, monkeypatch):
+    # Enrollments created before pyotp 2.12 are 16 characters (80 bits),
+    # which strict pyotp now refuses to construct. Verification must still
+    # honor them through LegacyTOTP so existing users are not locked out.
+    otp_secret = 'JBSWY3DPEHPK3PXP'
+    with pytest.raises(ValueError):
+        pyotp.TOTP(otp_secret)
+    current_time = 2_000_000_000
+    monkeypatch.setattr(
+        'powerdnsadmin.models.user.time.time', lambda: current_time)
+    with app.app_context():
+        administrator = User.query.filter_by(username=test_admin_user).one()
+        administrator.otp_secret = otp_secret
+        db.session.commit()
+
+    try:
+        login_page = client.get('/login')
+        password_response = client.post(
+            '/login',
+            data={
+                'username': app.config['TEST_ADMIN_USER'],
+                'password': app.config['TEST_ADMIN_PASSWORD'],
+                'auth_method': 'LOCAL',
+                '_csrf_token': csrf_token(login_page),
+            },
+        )
+
+        otp_token = LegacyTOTP(otp_secret).at(current_time)
+        otp_response = client.post(
+            '/login',
+            data={
+                'otptoken': otp_token,
                 '_csrf_token': csrf_token(password_response),
             },
         )
@@ -240,6 +351,21 @@ def test_expired_login_csrf_clears_authentication_and_returns_fresh_form(
     assert dashboard_redirect.status_code == 302
     assert dashboard_redirect.headers['Location'].rstrip('/').endswith(
         '/dashboard')
+
+
+def test_disabled_signup_returns_not_found_for_get_and_post(app, client, initial_data):
+    registration = client.get('/register')
+    assert registration.status_code == 200
+    token = csrf_token(registration)
+
+    with app.app_context():
+        assert Setting().set('signup_enabled', False)
+    try:
+        assert client.get('/register').status_code == 404
+        assert client.post('/register', data={'_csrf_token': token}).status_code == 404
+    finally:
+        with app.app_context():
+            assert Setting().set('signup_enabled', True)
 
 
 def test_expired_registration_csrf_does_not_create_user_and_returns_fresh_form(

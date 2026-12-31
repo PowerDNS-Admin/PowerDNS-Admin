@@ -1,3 +1,5 @@
+**Legacy.** This guide is no longer updated. A new Fedora installation document will replace it.
+
 ```
 NOTE: If you are logged in as User and not root, add "sudo", or get root by sudo -i.
       Normally under centos you are anyway mostly root.
@@ -26,11 +28,9 @@ pip3.7 install -U pip
 ```bash
 pip install -U virtualenv
 ```
-**Install Yarn for building NodeJS asset files:**
-```bash
-dnf install npm
-npm install yarn -g
-```
+**Install Node.js and enable Yarn for building frontend asset files:**
+
+This legacy guide predates the current frontend toolchain. Install Node.js 20 or newer and enable Corepack as described in the [general installation guide](General.md#frontend-asset-toolchain). Do not install Yarn Classic with `npm install -g yarn`.
 
 ## Clone the PowerDNS-Admin repository to the installation path:
 ```bash
@@ -52,9 +52,10 @@ pip install -r requirements.txt
 
 ## Running PowerDNS-Admin
 
-NOTE: The default config file is located at `./powerdnsadmin/default_config.py`. If you want to load another one, please set the `FLASK_CONF` environment variable. E.g.
+NOTE: The default config file is located at `./powerdnsadmin/default_config.py`. Copy `configs/development.py` and replace `SECRET_KEY` and `SALT` in the copy before starting. Startup refuses a missing, short, or published value. `SECRET_KEY` must be at least 32 characters (`python3 -c 'import secrets; print(secrets.token_hex(32))'`). `SALT` must be the output of `bcrypt.gensalt()` (`python3 -c 'import bcrypt; print(bcrypt.gensalt().decode())'`). Point `FLASK_CONF` at the copy. E.g.
 ```bash
-export FLASK_CONF=../configs/development.py
+cp configs/development.py configs/production.py
+export FLASK_CONF=../configs/production.py
 ```
 
 **Then create the database schema by running:**
@@ -65,7 +66,8 @@ export FLASK_CONF=../configs/development.py
 
 **Also, we should generate asset files:**
 ```
-(flask) [khanh@localhost powerdns-admin] yarn install --pure-lockfile
+(flask) [khanh@localhost powerdns-admin] yarn install --immutable --inline-builds
+(flask) [khanh@localhost powerdns-admin] ln -s ../../node_modules powerdnsadmin/static/node_modules
 (flask) [khanh@localhost powerdns-admin] flask assets build
 ```
 

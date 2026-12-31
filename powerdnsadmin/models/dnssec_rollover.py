@@ -1,5 +1,6 @@
 import json
-from datetime import datetime
+
+from powerdnsadmin.lib.utc import utc_now_naive
 
 from .base import db
 
@@ -21,7 +22,7 @@ class DnssecRollover(db.Model):
     algorithm = db.Column(db.String(32), nullable=False)
     bits = db.Column(db.Integer, nullable=False)
     started_by = db.Column(db.String(128), nullable=False)
-    started_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    started_at = db.Column(db.DateTime, nullable=False, default=utc_now_naive)
     not_before = db.Column(db.DateTime, nullable=True)
     parent_ds_confirmed_at = db.Column(db.DateTime, nullable=True)
     completed_at = db.Column(db.DateTime, nullable=True)
@@ -123,7 +124,7 @@ class DnssecRolloverKey(db.Model):
     bits = db.Column(db.Integer, nullable=True)
     dnskey = db.Column(db.Text(), nullable=False)
     ds = db.Column(db.Text(), nullable=False, default='[]')
-    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, nullable=False, default=utc_now_naive)
     rollover = db.relationship(
         'DnssecRollover', back_populates='key_references')
 

@@ -90,6 +90,13 @@ def api_security_data(app, initial_data):
         administrator_plain_key = administrator_key.plain_key
         administrator_key.create()
 
+        operator_key = ApiKey(
+            desc='security-operator-key',
+            role_name='Operator',
+        )
+        operator_plain_key = operator_key.plain_key
+        operator_key.create()
+
         data = {
             'operator_headers': basic_auth_headers(
                 operator_username, operator_password),
@@ -100,6 +107,8 @@ def api_security_data(app, initial_data):
             'scoped_key_headers': apikey_headers(scoped_plain_key),
             'administrator_key_headers': apikey_headers(
                 administrator_plain_key),
+            'operator_key_headers': apikey_headers(
+                operator_plain_key),
             'scoped_key_id': scoped_key.id,
             'mixed_scope_key_id': mixed_scope_key.id,
             'mixed_scope_key_hash': mixed_scope_key.key,
@@ -118,6 +127,7 @@ def api_security_data(app, initial_data):
                 'ordinary-user-visible-key',
                 'mixed-tenant-key',
                 'security-administrator-key',
+                'security-operator-key',
                 'allowed-operator-key'):
             key = ApiKey.query.filter_by(description=description).first()
             if key is not None:
@@ -192,6 +202,9 @@ def test_self_user_response_has_an_explicit_safe_schema(
         'email',
         'role',
         'accounts',
+        # Enrollment-strength metadata only, never the secret itself; the
+        # flag exists so users and administrators can see legacy MFA.
+        'otp_secret_is_legacy',
     }
 
 
@@ -445,6 +458,42 @@ def test_user_apikey_cannot_read_server_metadata(
     assert response.status_code == 401
 
 
+@pytest.mark.parametrize('path', [
+    pytest.param('/api/v1/servers', id='server-list'),
+    pytest.param('/api/v1/servers/localhost', id='server-detail'),
+])
+def test_operator_apikey_can_read_server_metadata(
+        path, client, api_security_data, monkeypatch):
+    monkeypatch.setattr(
+        'powerdnsadmin.routes.api.helper.forward_request',
+        lambda: ForwardResponse(content=b'{"id":"localhost"}'),
+    )
+
+    response = client.get(
+        path,
+        headers=api_security_data['operator_key_headers'],
+    )
+
+    assert response.status_code == 200
+    assert response.get_data(as_text=True) == '{"id":"localhost"}'
+
+
+def test_operator_apikey_cannot_update_server_metadata(
+        client, api_security_data, monkeypatch):
+    monkeypatch.setattr(
+        'powerdnsadmin.routes.api.helper.forward_request',
+        lambda: pytest.fail('server metadata must not be forwarded'),
+    )
+
+    response = client.put(
+        '/api/v1/servers/localhost/config',
+        headers=api_security_data['operator_key_headers'],
+        json={'config': []},
+    )
+
+    assert response.status_code == 401
+
+
 def test_administrator_apikey_can_read_server_metadata(
         client, api_security_data, monkeypatch):
     monkeypatch.setattr(
@@ -475,6 +524,72 @@ def test_user_apikey_cannot_access_another_tenants_zone_subpath(
     )
 
     assert response.status_code == 403
+
+
+def test_scoped_key_cannot_traverse_into_another_zone(
+        client, api_security_data, monkeypatch):
+    forwarded = []
+
+    def capture(method, url, headers=None, verify=None, json=None):
+        forwarded.append(url)
+        raise AssertionError('traversal must not be forwarded')
+
+    monkeypatch.setattr(
+        'powerdnsadmin.lib.helper.requests.request', capture)
+
+    allowed = api_security_data['allowed_domain_name']
+    private = api_security_data['private_domain_name']
+    paths = [
+        '/api/v1/servers/localhost/zones/{}/../{}'.format(allowed, private),
+        '/api/v1/servers/localhost/zones/{0}/%2e%2e/{1}'.format(allowed, private),
+        '/api/v1/servers/localhost/zones/{0}/foo/../../{1}'.format(
+            allowed, private),
+    ]
+    for path in paths:
+        response = client.get(
+            path, headers=api_security_data['scoped_key_headers'])
+        assert response.status_code == 400, path
+    assert forwarded == []
+
+
+def test_zone_proxy_honors_tls_verification(
+        app, client, api_security_data, monkeypatch):
+    forwarded = []
+
+    class Response:
+        content = b'[]'
+        status_code = 200
+        headers = {}
+
+    def capture(method, url, headers=None, verify=None, json=None):
+        forwarded.append({'url': url, 'verify': verify, 'headers': headers})
+        return Response()
+
+    monkeypatch.setattr(
+        'powerdnsadmin.lib.helper.requests.request', capture)
+    allowed = api_security_data['allowed_domain_name']
+    path = '/api/v1/servers/localhost/zones/{}/metadata'.format(allowed)
+
+    with app.app_context():
+        Setting().set('verify_ssl_connections', 'True')
+    verified = client.get(
+        path, headers=api_security_data['scoped_key_headers'])
+    assert verified.status_code == 200
+    assert forwarded[-1]['verify'] is True
+    assert allowed in forwarded[-1]['url']
+    assert '..' not in forwarded[-1]['url']
+    assert forwarded[-1]['headers']['X-API-KEY']
+
+    with app.app_context():
+        Setting().set('verify_ssl_connections', 'False')
+    try:
+        disabled = client.get(
+            path, headers=api_security_data['scoped_key_headers'])
+        assert disabled.status_code == 200
+        assert forwarded[-1]['verify'] is False
+    finally:
+        with app.app_context():
+            Setting().set('verify_ssl_connections', 'True')
 
 
 def test_user_apikey_can_access_its_own_zone_subpath(

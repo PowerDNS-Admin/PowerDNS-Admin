@@ -1,3 +1,5 @@
+**Legacy.** This guide is no longer updated. A new installation document will replace it.
+
 # Installing PowerDNS-Admin on CentOS 7
 
 ```
@@ -30,12 +32,9 @@ pip install -U virtualenv
 yum install gcc openldap-devel xmlsec1-devel xmlsec1-openssl libtool-ltdl-devel
 ```
 
-### Install yarn to build asset files + Nodejs 14:
-```
-curl -sL https://rpm.nodesource.com/setup_14.x | bash -
-curl -sL https://dl.yarnpkg.com/rpm/yarn.repo -o /etc/yum.repos.d/yarn.repo
-yum install yarn
-```
+### Install Node.js and enable Yarn
+
+This legacy guide predates the current frontend toolchain. Install Node.js 20 or newer and enable Corepack as described in the [general installation guide](General.md#frontend-asset-toolchain). Do not install the Yarn Classic package from the old yarnpkg RPM repository.
 
 ### Checkout source code and create virtualenv:
 NOTE: Please adjust `/opt/web/powerdns-admin` to your local web application directory
@@ -54,9 +53,10 @@ pip install -r requirements.txt
 ```
 
 ## Running PowerDNS-Admin:
-NOTE: The default config file is located at `./powerdnsadmin/default_config.py`. If you want to load another one, please set the `FLASK_CONF` environment variable. E.g.
+NOTE: The default config file is located at `./powerdnsadmin/default_config.py`. Copy `configs/development.py` and replace `SECRET_KEY` and `SALT` in the copy before starting. Startup refuses a missing, short, or published value. `SECRET_KEY` must be at least 32 characters (`python3 -c 'import secrets; print(secrets.token_hex(32))'`). `SALT` must be the output of `bcrypt.gensalt()` (`python3 -c 'import bcrypt; print(bcrypt.gensalt().decode())'`). Point `FLASK_CONF` at the copy. E.g.
 ```bash
-export FLASK_CONF=../configs/development.py
+cp configs/development.py configs/production.py
+export FLASK_CONF=../configs/production.py
 ```
 
 ### Create the database schema:
@@ -67,7 +67,8 @@ flask db upgrade
 
 **Also, we should generate asset files:**
 ```
-yarn install --pure-lockfile
+yarn install --immutable --inline-builds
+ln -s ../../node_modules powerdnsadmin/static/node_modules
 flask assets build
 ```
 

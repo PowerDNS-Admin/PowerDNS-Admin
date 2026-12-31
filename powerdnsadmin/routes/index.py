@@ -1,27 +1,72 @@
-import re
-import traceback
-import datetime
 import base64
+import datetime
+import re
 import string
-from zxcvbn import zxcvbn
-from flask import Blueprint, render_template, make_response, url_for, current_app, g, session, request, redirect, abort
-from flask_login import login_required, current_user
+import time
 
+from flask import (
+    Blueprint,
+    abort,
+    current_app,
+    g,
+    make_response,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from flask_login import current_user, login_required
+from zxcvbn import zxcvbn
+
+from ..lib import utils
+from ..lib.auth_throttle import (
+    THROTTLE_MESSAGE,
+    AuthenticationThrottled,
+    ThrottleStoreUnavailable,
+    active_retry_after,
+    authentication_source,
+    credentials_bounded,
+    record_malformed,
+)
+from ..lib.password_login import (
+    OTP_FAILURE_LIMIT,
+    OTP_FAILURE_MESSAGE,
+    clear_otp_failures,
+    otp_enrollment_confirmation_blocked,
+    otp_failure_state,
+    otp_failures_blocked,
+    otp_lock_message,
+    password_login_blocked,
+    register_otp_failure,
+)
+from ..models.base import db
+from ..models.setting import Setting
+from ..models.user import Anonymous, User
+from ..services.email import send_account_verification
+from ..services.token import confirm_token
 from . import oauth as oauth_routes
 from . import saml as saml_routes
-from .auth_session import authenticate_user, signin_history, clear_session, prepare_welcome_user
+from .auth_session import (
+    authenticate_user,
+    clear_session,
+    prepare_welcome_user,
+    record_otp_login_failure,
+    record_two_factor_change,
+    record_user_event,
+    signin_history,
+)
 from .base import captcha, login_manager
-from ..lib import utils
-from ..models.base import db
-from ..models.user import User, Anonymous
-from ..models.setting import Setting
-from ..services.token import confirm_token
-from ..services.email import send_account_verification
 
 index_bp = Blueprint('index',
                      __name__,
                      template_folder='templates',
                      url_prefix='/')
+
+# The password check that opened this challenge is not renewed by the
+# session idle timer. Five minutes or five wrong codes ends it.
+PENDING_TOTP_SECONDS = 300
+PENDING_TOTP_ATTEMPTS = OTP_FAILURE_LIMIT
 
 
 @index_bp.before_request
@@ -56,7 +101,22 @@ def ping():
 
 @index_bp.route('/healthcheck', methods=['GET'])
 def healthcheck():
+    from ..lib.auth_throttle import throttle_store_ready
+
+    if not throttle_store_ready():
+        return make_response('authentication throttling unavailable\n', 503)
     return make_response('ok')
+
+
+def _throttle_login(saml_enabled, retry_after):
+    response = make_response(render_template(
+        'login.html',
+        saml_enabled=saml_enabled,
+        error=THROTTLE_MESSAGE,
+    ), 429)
+    response.headers['Retry-After'] = str(max(1, int(retry_after)))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @index_bp.route('/login', methods=['GET', 'POST'])
@@ -66,17 +126,46 @@ def login():
     if g.user is not None and current_user.is_authenticated:
         return redirect(url_for('dashboard.dashboard'))
 
-    if request.args.get('restart'):
+    # Flask allows HEAD on a GET route. HEAD must render the page, not fall
+    # through the POST branch or return nothing.
+    reading = request.method in ('GET', 'HEAD')
+
+    # Restarting is navigation, never a submission: a POST must not wipe the
+    # pending challenge it is trying to complete.
+    if reading and request.args.get('restart'):
         clear_pending_totp()
 
     pending_totp_user_id = session.get('pending_totp_user_id')
+    if pending_totp_user_id is not None and not pending_totp_open():
+        clear_pending_totp()
+        pending_totp_user_id = None
+        if request.method == 'POST':
+            return render_template(
+                'login.html',
+                saml_enabled=SAML_ENABLED,
+                error='The sign-in code expired. Please sign in again.')
+
     if pending_totp_user_id is not None:
         pending_totp_user = db.session.get(User, pending_totp_user_id)
         if pending_totp_user is None or not pending_totp_user.otp_secret:
             clear_pending_totp()
             if request.method == 'POST':
                 return redirect(url_for('index.login'))
-        elif request.method == 'GET':
+        elif not pending_totp_version_current(pending_totp_user):
+            clear_pending_totp()
+            if request.method == 'POST':
+                return render_template(
+                    'login.html',
+                    saml_enabled=SAML_ENABLED,
+                    error='The sign-in code expired. Please sign in again.')
+        elif reading:
+            blocked = otp_failures_blocked(pending_totp_user)
+            if blocked:
+                clear_pending_totp()
+                return render_template(
+                    'login.html',
+                    saml_enabled=SAML_ENABLED,
+                    error=blocked)
             return render_template('login.html',
                                    saml_enabled=SAML_ENABLED,
                                    otp_required=True,
@@ -84,49 +173,69 @@ def login():
         else:
             otp_token = request.form.get('otptoken', '')
             auth_method = session.get('pending_totp_auth_method', 'LOCAL')
-            remember_me = session.get('pending_totp_remember', False)
+            blocked = _locked_login(
+                pending_totp_user, auth_method, SAML_ENABLED)
+            if blocked:
+                clear_pending_totp()
+                return blocked
             if not otp_token.isdigit() or not pending_totp_user.verify_totp(otp_token):
-                signin_history(pending_totp_user.username, auth_method, False)
+                locked = _record_rejected_login_code(
+                    pending_totp_user, auth_method, SAML_ENABLED)
+                if locked or pending_totp_failed():
+                    clear_pending_totp()
+                    return locked or render_template(
+                        'login.html',
+                        saml_enabled=SAML_ENABLED,
+                        error=OTP_FAILURE_MESSAGE)
                 return render_template('login.html',
                                        saml_enabled=SAML_ENABLED,
                                        otp_required=True,
                                        username=pending_totp_user.username,
                                        error='Invalid credentials')
 
+            clear_otp_failures(pending_totp_user)
             clear_pending_totp()
             apply_autoprovisioning(pending_totp_user, auth_method)
-            return authenticate_user(pending_totp_user, auth_method,
-                                     remember_me)
+            return authenticate_user(pending_totp_user, auth_method)
 
-    if request.method == 'GET':
+    if reading:
         return render_template('login.html', saml_enabled=SAML_ENABLED)
     elif request.method == 'POST':
         # process Local-DB authentication
-        username = request.form['username']
-        password = request.form['password']
+        username = request.form.get('username', '')
+        password = request.form.get('password', '')
         otp_token = request.form.get('otptoken')
         auth_method = request.form.get('auth_method', 'LOCAL')
-        session[
-            'authentication_type'] = 'LDAP' if auth_method != 'LOCAL' else 'LOCAL'
-        remember_me = True if 'remember' in request.form else False
 
-        if auth_method == 'LOCAL' and not Setting().get('local_db_enabled'):
+        source = authentication_source()
+        if not credentials_bounded(username, password):
+            retry = record_malformed(source)
+            if retry:
+                return _throttle_login(SAML_ENABLED, retry)
             return render_template(
                 'login.html',
                 saml_enabled=SAML_ENABLED,
-                error='Local authentication is disabled')
+                error='Invalid credentials')
+        retry = active_retry_after(source, username)
+        if retry:
+            return _throttle_login(SAML_ENABLED, retry)
 
         user = User(username=username,
                     password=password,
                     plain_text_password=password)
+        blocked = password_login_blocked(
+            user,
+            auth_method,
+            local_db_enabled=Setting().get('local_db_enabled'),
+            verify_user_email=Setting().get('verify_user_email'),
+        )
+        if blocked:
+            return render_template(
+                'login.html',
+                saml_enabled=SAML_ENABLED,
+                error=blocked)
 
         try:
-            if Setting().get('verify_user_email') and user.email and not user.confirmed:
-                return render_template(
-                    'login.html',
-                    saml_enabled=SAML_ENABLED,
-                    error='Please confirm your email address first')
-
             auth = user.is_validate(method=auth_method,
                                     src_ip=request.remote_addr)
             if auth == False:
@@ -134,10 +243,15 @@ def login():
                 return render_template('login.html',
                                        saml_enabled=SAML_ENABLED,
                                        error='Invalid credentials')
+        except AuthenticationThrottled as throttled:
+            signin_history(username, auth_method, False)
+            return _throttle_login(SAML_ENABLED, throttled.retry_after)
+        except ThrottleStoreUnavailable:
+            raise
         except Exception as e:
             current_app.logger.error(
-                "Cannot authenticate user. Error: {}".format(e))
-            current_app.logger.debug(traceback.format_exc())
+                f"Cannot authenticate user. Error: {e}")
+            current_app.logger.debug("Authentication exception details", exc_info=True)
             return render_template('login.html',
                                    saml_enabled=SAML_ENABLED,
                                    error=e)
@@ -146,17 +260,27 @@ def login():
         # who has TOTP configured. This avoids showing an irrelevant OTP field
         # to every user on the initial sign-in form.
         if user.otp_secret:
+            blocked = _locked_login(user, auth_method, SAML_ENABLED)
+            if blocked:
+                return blocked
             if otp_token and otp_token.isdigit():
                 good_token = user.verify_totp(otp_token)
                 if not good_token:
-                    signin_history(user.username, auth_method, False)
+                    locked = _record_rejected_login_code(
+                        user, auth_method, SAML_ENABLED)
+                    if locked:
+                        return locked
                     return render_template('login.html',
                                            saml_enabled=SAML_ENABLED,
                                            error='Invalid credentials')
+                clear_otp_failures(user)
             else:
                 session['pending_totp_user_id'] = user.id
                 session['pending_totp_auth_method'] = auth_method
-                session['pending_totp_remember'] = remember_me
+                session['pending_totp_deadline'] = time.time() + PENDING_TOTP_SECONDS
+                session['pending_totp_attempts'] = 0
+                session['pending_totp_session_version'] = int(
+                    user.session_version or 0)
                 return render_template('login.html',
                                        saml_enabled=SAML_ENABLED,
                                        otp_required=True,
@@ -164,13 +288,91 @@ def login():
 
         apply_autoprovisioning(user, auth_method)
 
-        return authenticate_user(user, auth_method, remember_me)
+        return authenticate_user(user, auth_method)
+
+
+def _record_rejected_login_code(user, auth_method, saml_enabled):
+    """Count one wrong login-form code and record that attempt.
+
+    Returns the locked login page when this attempt reaches the limit.
+    """
+    outcome = register_otp_failure(user) or {}
+    attempts = outcome.get('attempts') or 0
+    limit = outcome.get('limit') or OTP_FAILURE_LIMIT
+    locked_until = outcome.get('locked_until')
+    if attempts:
+        record_otp_login_failure(
+            user.username,
+            auth_method,
+            attempts,
+            limit,
+            locked_until=locked_until,
+            lock_minutes=outcome.get('lock_minutes'),
+        )
+    if not locked_until:
+        return None
+    return render_template(
+        'login.html',
+        saml_enabled=saml_enabled,
+        error=otp_lock_message(locked_until))
+
+
+def _locked_login(user, auth_method, saml_enabled):
+    """Record a login-form submission that arrives while the account is locked."""
+    state = otp_failure_state(user)
+    if not state or not state['locked_until']:
+        return None
+    record_otp_login_failure(
+        user.username,
+        auth_method,
+        state['attempts'] or OTP_FAILURE_LIMIT,
+        state['limit'],
+        locked_until=state['locked_until'],
+    )
+    return render_template(
+        'login.html',
+        saml_enabled=saml_enabled,
+        error=otp_lock_message(state['locked_until']))
 
 
 def clear_pending_totp():
     session.pop('pending_totp_user_id', None)
     session.pop('pending_totp_auth_method', None)
     session.pop('pending_totp_remember', None)
+    session.pop('pending_totp_deadline', None)
+    session.pop('pending_totp_attempts', None)
+    session.pop('pending_totp_session_version', None)
+
+
+def pending_totp_open():
+    """The password was accepted recently and the guess limit is not exhausted."""
+    deadline = session.get('pending_totp_deadline')
+    attempts = session.get('pending_totp_attempts') or 0
+    if deadline is None or time.time() > float(deadline):
+        return False
+    return attempts < PENDING_TOTP_ATTEMPTS
+
+
+def pending_totp_version_current(user):
+    """The password that opened this challenge has not been replaced."""
+    issued = session.get('pending_totp_session_version')
+    if issued is None:
+        return False
+    try:
+        issued = int(issued)
+    except (TypeError, ValueError):
+        return False
+    return (user.session_version or 0) == issued
+
+
+def pending_totp_failed():
+    """Record one wrong code. Return True when the challenge is now closed."""
+    attempts = int(session.get('pending_totp_attempts') or 0) + 1
+    session['pending_totp_attempts'] = attempts
+    if attempts >= PENDING_TOTP_ATTEMPTS or not pending_totp_open():
+        clear_pending_totp()
+        return True
+    return False
 
 
 def apply_autoprovisioning(user, auth_method):
@@ -229,8 +431,8 @@ def logout():
     remote_user_logout_url = current_app.config.get('REMOTE_USER_LOGOUT_URL')
     if current_app.config.get('REMOTE_USER_ENABLED') and remote_user_logout_url:
         current_app.logger.debug(
-            'Redirecting remote user "{0}" to logout URL {1}'
-            .format(current_user.username, remote_user_logout_url))
+            f'Redirecting remote user "{current_user.username}" to logout URL {remote_user_logout_url}'
+            )
         # Warning: if REMOTE_USER environment variable is still set and not cleared by
         # some external module, not defining a custom logout URL will trigger a loop
         # that will just log the user back in right after logging out
@@ -399,10 +601,15 @@ def register():
             try:
                 result = user.create_local_user()
                 if result and result['status']:
+                    record_user_event(
+                        f'Created user {user.username}',
+                        user.username,
+                        user.username,
+                    )
                     if Setting().get('verify_user_email'):
                         send_account_verification(email)
                     if Setting().get('otp_force') and Setting().get('otp_field_enabled'):
-                        user.update_profile(enable_otp=True)
+                        user.begin_otp_enrollment()
                         prepare_welcome_user(user.id)
                         return redirect(url_for('index.welcome'))
                     else:
@@ -415,8 +622,7 @@ def register():
                 current_app.logger.exception(
                     'Unable to register local user %r', username)
                 return render_template('register.html', error=e, captcha_enable=CAPTCHA_ENABLE)
-        else:
-            return render_template('errors/404.html'), 404
+    abort(404)
 
 
 # Show welcome page on first login if otp_force is enabled
@@ -426,21 +632,31 @@ def welcome():
         return redirect(url_for('index.index'))
 
     user = User(id=session['welcome_user_id'])
-    encoded_img_data = base64.b64encode(user.get_qrcode_value())
+    if not user.username:
+        session.pop('welcome_user_id', None)
+        return redirect(url_for('index.index'))
+    if not user.otp_pending_secret:
+        if user.otp_secret:
+            session.pop('welcome_user_id', None)
+            return redirect(url_for('index.index'))
+        user.begin_otp_enrollment()
+    if not user.otp_pending_secret:
+        session.pop('welcome_user_id', None)
+        return redirect(url_for('index.index'))
+
+    encoded_img_data = base64.b64encode(user.get_pending_qrcode_value())
 
     if request.method == 'GET':
         return render_template('register_otp.html', qrcode_image=encoded_img_data.decode(), user=user)
     elif request.method == 'POST':
         otp_token = request.form.get('otptoken', '')
-        if otp_token and otp_token.isdigit():
-            good_token = user.verify_totp(otp_token)
-            if not good_token:
-                return render_template('register_otp.html', qrcode_image=encoded_img_data.decode(), user=user,
-                                       error="Invalid token")
-        else:
+        rejected = otp_enrollment_confirmation_blocked(user, otp_token)
+        if rejected:
             return render_template('register_otp.html', qrcode_image=encoded_img_data.decode(), user=user,
-                                   error="Token required")
-        session.pop('welcome_user_id')
+                                   error=rejected)
+        record_two_factor_change(
+            user.username, True, created_by=user.username)
+        session.pop('welcome_user_id', None)
         return redirect(url_for('index.index'))
 
 
@@ -455,13 +671,13 @@ def confirm_email(token):
     if user.confirmed:
         # Already confirmed
         current_app.logger.info(
-            "User email {} already confirmed".format(email))
+            f"User email {email} already confirmed")
         return render_template('email_confirmation.html', status=2)
     else:
         # Confirm email is valid
         user.update_confirmed(confirmed=1)
         current_app.logger.info(
-            "User email {} confirmed successfully".format(email))
+            f"User email {email} confirmed successfully")
         return render_template('email_confirmation.html', status=1)
 
 

@@ -69,6 +69,13 @@ def client(app):
     client = app.test_client()
     yield client
 
+
+@pytest.fixture(autouse=True)
+def fail_on_api_audit_write_error(caplog):
+    yield
+    assert 'Failed to record API history' not in caplog.text
+
+
 def load_data(setting_name, *args, **kwargs):
     if setting_name == 'maintenance':
         return 0

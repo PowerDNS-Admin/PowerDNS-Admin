@@ -4,39 +4,78 @@ import string
 from base64 import b64encode
 from urllib.parse import quote_plus, urljoin
 
-from flask import (Blueprint, g, request, abort, current_app, make_response, jsonify)
+from flask import Blueprint, abort, current_app, g, jsonify, make_response, request
 from werkzeug.local import LocalProxy
 
-from .base import csrf
 from ..decorators import (
-    api_basic_auth, api_can_create_domain, api_can_remove_domain, is_json,
+    allowed_record_ttl,
+    allowed_record_types,
+    api_authenticated_user,
+    api_basic_auth,
+    api_can_create_domain,
+    api_can_remove_domain,
+    api_role_can,
     apikey_auth,
-    apikey_can_create_domain, apikey_can_remove_domain,
-    apikey_is_admin, apikey_can_access_domain, apikey_can_configure_dnssec,
-    api_role_can, apikey_or_basic_auth,
-    api_authenticated_user, callback_if_request_body_contains_key,
-    allowed_record_types, allowed_record_ttl
+    apikey_can_access_domain,
+    apikey_can_configure_dnssec,
+    apikey_can_create_domain,
+    apikey_can_remove_domain,
+    apikey_is_admin,
+    apikey_is_operator,
+    apikey_or_basic_auth,
+    callback_if_request_body_contains_key,
+    establish_api_identity,
+    is_json,
 )
-from ..lib import utils, helper
+from ..lib import helper, utils
+from ..lib.apikey_authorization import apikey_administration_error, is_exact_role_name
 from ..lib.errors import (
+    AccountCreateDuplicate,
+    AccountCreateFail,
+    AccountDeleteFail,
+    AccountNotExists,
+    AccountUpdateFail,
+    ApiKeyCreateFail,
+    ApiKeyNotUsable,
+    DomainAccessForbidden,
+    DomainAlreadyExists,
+    DomainNotExists,
+    InvalidAccountNameException,
+    NotEnoughPrivileges,
+    RequestIsNotJSON,
     StructuredException,
-    DomainNotExists, DomainAlreadyExists, DomainAccessForbidden,
-    RequestIsNotJSON, ApiKeyCreateFail, ApiKeyNotUsable, NotEnoughPrivileges,
-    AccountCreateFail, AccountUpdateFail, AccountDeleteFail,
-    AccountCreateDuplicate, AccountNotExists,
-    UserCreateFail, UserCreateDuplicate, UserUpdateFail, UserDeleteFail,
-    UserUpdateFailEmail, InvalidAccountNameException
+    UserCreateDuplicate,
+    UserCreateFail,
+    UserDeleteFail,
+    UserUpdateFail,
+    UserUpdateFailEmail,
 )
+from ..lib.history import normalize_history_detail
 from ..lib.schema import (
-    ApiKeySchema, DomainSchema, ApiPlainKeySchema, UserSchema, AccountSchema,
+    AccountSchema,
+    ApiKeySchema,
+    ApiPlainKeySchema,
+    DomainSchema,
     UserDetailedSchema,
+    UserSchema,
 )
+from ..lib.totp import secret_meets_enrollment_policy
 from ..lib.user_authorization import user_update_authorization_error
+from ..lib.zone_export import export_allowed, export_zone, zone_download
 from ..models import (
-    User, Domain, DomainUser, Account, AccountUser, History, Setting, ApiKey,
+    Account,
+    AccountUser,
+    ApiKey,
+    Domain,
+    DomainUser,
+    History,
     Role,
+    Setting,
+    User,
 )
 from ..models.base import db
+from .auth_session import record_user_event
+from .base import csrf
 
 api_bp = Blueprint('api', __name__, url_prefix='/api/v1')
 apilist_bp = Blueprint('apilist', __name__, url_prefix='/')
@@ -102,6 +141,23 @@ def get_user_apikeys(domain_name=None):
     ]
 
 
+def _request_json_object():
+    data = request.get_json()
+    if not isinstance(data, dict):
+        abort(400, description='Expected a JSON object')
+    return data
+
+
+def _user_confirmed(value):
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value in ('0', '1'):
+        return value == '1'
+    abort(400, description='confirmed must be a Boolean or a legacy 0 or 1 value')
+
+
 def get_role_id(role_name, role_id=None):
     if role_id:
         if role_name:
@@ -126,6 +182,21 @@ def handle_400(err):
 @api_bp.errorhandler(401)
 def handle_401(err):
     return jsonify({"msg": "Unauthorized"}), 401
+
+
+def _too_many_attempts(err):
+    response = jsonify({
+        "msg": "Too many authentication attempts. Try again later."
+    })
+    response.status_code = 429
+    response.headers['Retry-After'] = str(getattr(err, 'retry_after', 1))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@api_bp.errorhandler(429)
+def handle_429(err):
+    return _too_many_attempts(err)
 
 
 @api_bp.errorhandler(404)
@@ -183,20 +254,50 @@ def handle_request_is_not_json(err):
     return jsonify(err.to_dict()), err.status_code
 
 
+def _api_actor_role_name():
+    """Role of the credential this request already authenticated, if any."""
+    basic_user = getattr(g, 'basic_auth_user', None)
+    if basic_user is not None and getattr(basic_user, 'role', None) is not None:
+        return basic_user.role.name
+    api_key = getattr(g, 'apikey', None)
+    if api_key is not None and getattr(api_key, 'role', None) is not None:
+        return api_key.role.name
+    return None
+
+
 @api_bp.before_request
 @is_json
 def before_request():
-    # Check site is in maintenance mode
+    # Authentication has to happen before the maintenance check. The view
+    # decorators run later, so checking current_user here used to see an
+    # anonymous user and skip the restriction.
+    establish_api_identity()
     maintenance = Setting().get('maintenance')
-    if (maintenance and current_user.is_authenticated and current_user.role.name not in ['Administrator', 'Operator']):
+    role_name = _api_actor_role_name()
+    if (maintenance and role_name is not None
+            and role_name not in ['Administrator', 'Operator']):
         return make_response(
             jsonify({
                 "status": False,
                 "msg": "Site is in maintenance mode"
-            }))
+            }), 503)
+
+
+@apilist_bp.errorhandler(429)
+def handle_apilist_429(err):
+    return _too_many_attempts(err)
+
+
+@apilist_bp.errorhandler(401)
+def handle_apilist_401(err):
+    # The application 401 handler redirects browsers to the login page.
+    # This route is an API call, so a missing or rejected key stays a 401.
+    return jsonify({"msg": "Unauthorized"}), 401
 
 
 @apilist_bp.route('/api', methods=['GET'])
+@apikey_auth
+@csrf.exempt
 def index():
     return '[{"url": "/api/v1", "version": 1}]', 200
 
@@ -226,7 +327,8 @@ def api_login_create_zone():
                                   accept='application/json; q=1',
                                   verify=Setting().get('verify_ssl_connections'))
     except Exception as e:
-        current_app.logger.error("Cannot create zone. Error: {}".format(e))
+        current_app.logger.error(f"Cannot create zone. Error: {e}")
+        current_app.logger.debug("API exception details", exc_info=True)
         abort(500)
 
     if resp.status_code == 201:
@@ -237,7 +339,7 @@ def api_login_create_zone():
         domain.update()
         domain_id = domain.get_id_by_name(data['name'].rstrip('.'))
 
-        history = History(msg='Add zone {0}'.format(
+        history = History(msg='Add zone {}'.format(
             data['name'].rstrip('.')),
             detail=json.dumps(data),
             created_by=current_user.username,
@@ -309,14 +411,14 @@ def api_login_delete_zone(domain_name):
             domain = Domain()
             domain.update()
 
-            history = History(msg='Delete zone {0}'.format(
-                utils.pretty_domain_name(domain_name)),
+            history = History(msg=f'Delete zone {utils.pretty_domain_name(domain_name)}',
                 detail='',
                 created_by=current_user.username)
             history.add()
 
     except Exception as e:
-        current_app.logger.error('Error: {0}'.format(e))
+        current_app.logger.error(f'Error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         abort(500)
 
     return resp.content, resp.status_code, resp.headers.items()
@@ -349,19 +451,22 @@ def api_generate_apikey():
     else:
         accounts = [a['name'] if isinstance(a, dict) else a for a in data['accounts']]
 
-    description = data['description'] if 'description' in data else None
+    description = data.get('description', None)
 
     if isinstance(data['role'], str):
         role_name = data['role']
-    elif isinstance(data['role'], dict) and 'name' in data['role'].keys():
+    elif isinstance(data['role'], dict) and 'name' in data['role']:
         role_name = data['role']['name']
     else:
         abort(400)
 
-    if (current_user.role.name == 'Operator' and
-            role_name == 'Administrator'):
-        raise NotEnoughPrivileges(
-            message='Operator cannot create an Administrator API key')
+    if not is_exact_role_name(role_name):
+        abort(400)
+
+    authorization_error = apikey_administration_error(
+        current_user, requested_role_name=role_name, create=True)
+    if authorization_error:
+        raise NotEnoughPrivileges(message=authorization_error)
 
     if role_name == 'User' and len(domains) == 0 and len(accounts) == 0:
         current_app.logger.error("Apikey with User role must have zones or accounts")
@@ -400,12 +505,12 @@ def api_generate_apikey():
         domain_list = [item.name for item in domain_obj_list]
         user_domain_list = [item.name for item in user_domain_obj_list]
 
-        current_app.logger.debug("Input zone list: {0}".format(domain_list))
-        current_app.logger.debug("User zone list: {0}".format(user_domain_list))
+        current_app.logger.debug(f"Input zone list: {domain_list}")
+        current_app.logger.debug(f"User zone list: {user_domain_list}")
 
         inter = set(domain_list).intersection(set(user_domain_list))
 
-        if not (len(inter) == len(domain_list)):
+        if len(inter) != len(domain_list):
             msg = "You don't have access to one of zones"
             current_app.logger.error(msg)
             raise DomainAccessForbidden(message=msg)
@@ -418,7 +523,8 @@ def api_generate_apikey():
     try:
         apikey.create()
     except Exception as e:
-        current_app.logger.error('Error: {0}'.format(e))
+        current_app.logger.error(f'Error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         raise ApiKeyCreateFail(message='Api key create failed')
 
     apikey.plain_key = b64encode(apikey.plain_key.encode('utf-8')).decode('utf-8')
@@ -434,8 +540,7 @@ def api_get_apikeys(domain_name):
 
     if current_user.role.name not in ['Administrator', 'Operator']:
         if domain_name:
-            msg = "Check if zone {0} exists and is allowed for user.".format(
-                domain_name)
+            msg = f"Check if zone {domain_name} exists and is allowed for user."
             current_app.logger.debug(msg)
             apikeys = get_user_apikeys(domain_name)
 
@@ -452,7 +557,8 @@ def api_get_apikeys(domain_name):
                 apikeys = get_user_apikeys()
                 current_app.logger.debug(apikey_schema.dump(apikeys))
             except Exception as e:
-                current_app.logger.error('Error: {0}'.format(e))
+                current_app.logger.error(f'Error: {e}')
+                current_app.logger.debug("API exception details", exc_info=True)
                 abort(500)
     else:
         current_app.logger.debug("Getting all zones for administrative user")
@@ -460,7 +566,8 @@ def api_get_apikeys(domain_name):
             apikeys = ApiKey.query.all()
             current_app.logger.debug(apikey_schema.dump(apikeys))
         except Exception as e:
-            current_app.logger.error('Error: {0}'.format(e))
+            current_app.logger.error(f'Error: {e}')
+            current_app.logger.debug("API exception details", exc_info=True)
             abort(500)
 
     return jsonify(apikey_schema.dump(apikeys)), 200
@@ -471,9 +578,9 @@ def api_get_apikeys(domain_name):
 def api_get_apikey(apikey_id):
     current_app.logger.debug(current_user.role.name)
 
-    if current_user.role.name not in ['Administrator', 'Operator']:
-        if apikey_id not in [a.id for a in get_user_apikeys()]:
-            raise DomainAccessForbidden()
+    if (current_user.role.name not in ['Administrator', 'Operator']
+            and apikey_id not in [a.id for a in get_user_apikeys()]):
+        raise DomainAccessForbidden()
 
     apikey = db.session.get(ApiKey, apikey_id)
 
@@ -494,6 +601,11 @@ def api_delete_apikey(apikey_id):
 
     current_app.logger.debug(current_user.role.name)
 
+    authorization_error = apikey_administration_error(
+        current_user, apikey=apikey)
+    if authorization_error:
+        raise NotEnoughPrivileges(message=authorization_error)
+
     if current_user.role.name not in ['Administrator', 'Operator']:
         apikeys = get_user_apikeys()
         user_domains_obj_list = current_user.get_domain().all()
@@ -504,7 +616,7 @@ def api_delete_apikey(apikey_id):
 
         inter = set(apikey_domains_list).intersection(set(user_domains_list))
 
-        if not (len(inter) == len(apikey_domains_list)):
+        if len(inter) != len(apikey_domains_list):
             msg = "You don't have access to some zones apikey belongs to"
             current_app.logger.error(msg)
             raise DomainAccessForbidden(message=msg)
@@ -515,7 +627,8 @@ def api_delete_apikey(apikey_id):
     try:
         apikey.delete()
     except Exception as e:
-        current_app.logger.error('Error: {0}'.format(e))
+        current_app.logger.error(f'Error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         abort(500)
 
     return '', 204
@@ -537,14 +650,17 @@ def api_update_apikey(apikey_id):
         abort(404)
 
     data = request.get_json()
-    description = data['description'] if 'description' in data else None
+    description = data.get('description', None)
 
     if 'role' in data:
         if isinstance(data['role'], str):
             role_name = data['role']
-        elif isinstance(data['role'], dict) and 'name' in data['role'].keys():
+        elif isinstance(data['role'], dict) and 'name' in data['role']:
             role_name = data['role']['name']
         else:
+            abort(400)
+
+        if not is_exact_role_name(role_name):
             abort(400)
 
         target_role = role_name
@@ -552,10 +668,10 @@ def api_update_apikey(apikey_id):
         role_name = None
         target_role = apikey.role.name
 
-    if (current_user.role.name == 'Operator' and
-            target_role == 'Administrator'):
-        raise NotEnoughPrivileges(
-            message='Operator cannot grant the Administrator API key role')
+    authorization_error = apikey_administration_error(
+        current_user, apikey=apikey, requested_role_name=role_name)
+    if authorization_error:
+        raise NotEnoughPrivileges(message=authorization_error)
 
     if 'domains' not in data:
         domains = None
@@ -571,7 +687,7 @@ def api_update_apikey(apikey_id):
     else:
         accounts = [a['name'] if isinstance(a, dict) else a for a in data['accounts']]
 
-    current_app.logger.debug('Updating apikey with id {0}'.format(apikey_id))
+    current_app.logger.debug(f'Updating apikey with id {apikey_id}')
 
     if target_role == 'User':
         current_domains = [item.name for item in apikey.domains]
@@ -632,13 +748,13 @@ def api_update_apikey(apikey_id):
         domain_list = [item.name for item in domain_obj_list]
         user_domain_list = [item.name for item in user_domain_obj_list]
 
-        current_app.logger.debug("Input zone list: {0}".format(domain_list))
+        current_app.logger.debug(f"Input zone list: {domain_list}")
         current_app.logger.debug(
-            "User zone list: {0}".format(user_domain_list))
+            f"User zone list: {user_domain_list}")
 
         inter = set(domain_list).intersection(set(user_domain_list))
 
-        if not (len(inter) == len(domain_list)):
+        if len(inter) != len(domain_list):
             msg = "You don't have access to one of zones"
             current_app.logger.error(msg)
             raise DomainAccessForbidden(message=msg)
@@ -666,7 +782,8 @@ def api_update_apikey(apikey_id):
                       accounts=accounts,
                       description=description)
     except Exception as e:
-        current_app.logger.error('Error: {0}'.format(e))
+        current_app.logger.error(f'Error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         abort(500)
 
     return '', 204
@@ -695,32 +812,33 @@ def api_create_user():
     """
     Create new user
     """
-    data = request.get_json()
-    username = data['username'] if 'username' in data else None
-    password = data['password'] if 'password' in data else None
+    data = _request_json_object()
+    username = data.get('username', None)
+    password = data.get('password', None)
     plain_text_password = (
-        data['plain_text_password']
-        if 'plain_text_password' in data
-        else None
+        data.get('plain_text_password', None)
     )
-    firstname = data['firstname'] if 'firstname' in data else None
-    lastname = data['lastname'] if 'lastname' in data else None
-    email = data['email'] if 'email' in data else None
-    otp_secret = data['otp_secret'] if 'otp_secret' in data else None
-    confirmed = data['confirmed'] if 'confirmed' in data else None
-    role_name = data['role_name'] if 'role_name' in data else None
-    role_id = data['role_id'] if 'role_id' in data else None
+    firstname = data.get('firstname', None)
+    lastname = data.get('lastname', None)
+    email = data.get('email', None)
+    otp_secret = data.get('otp_secret', None)
+    confirmed = _user_confirmed(data.get('confirmed'))
+    role_name = data.get('role_name', None)
+    role_id = data.get('role_id', None)
 
     # Create user
     if not username:
-        current_app.logger.debug('Invalid username {}'.format(username))
+        current_app.logger.debug(f'Invalid username {username}')
         abort(400)
-    if not confirmed:
-        confirmed = False
-    elif confirmed is not True:
-        current_app.logger.debug('Invalid confirmed {}'.format(confirmed))
+    if otp_secret and (
+            getattr(current_user, 'role', None) is None
+            or current_user.role.name != 'Administrator'):
+        raise NotEnoughPrivileges(
+            message='Only an Administrator can set a two-factor secret')
+    if otp_secret and not secret_meets_enrollment_policy(otp_secret):
+        current_app.logger.debug(
+            'Rejecting a two-factor secret below the enrollment policy')
         abort(400)
-
     if not plain_text_password and not password:
         plain_text_password = ''.join(
             secrets.choice(string.ascii_letters + string.digits)
@@ -730,7 +848,7 @@ def api_create_user():
     role_id = get_role_id(role_name, role_id)
     if not role_id:
         current_app.logger.debug(
-            'Invalid role {}/{}'.format(role_name, role_id))
+            f'Invalid role {role_name}/{role_id}')
         abort(400)
     role = db.session.get(Role, role_id)
     authorization_error = user_update_authorization_error(
@@ -750,22 +868,24 @@ def api_create_user():
         role_id=role_id,
         email=email,
         otp_secret=otp_secret,
-        confirmed=confirmed,
+        confirmed=confirmed if confirmed is not None else False,
     )
     try:
         result = user.create_local_user()
     except Exception as e:
-        current_app.logger.error('Create user ({}, {}) error: {}'.format(
-            username, email, e))
+        current_app.logger.error(f'Create user ({username}, {email}) error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         raise UserCreateFail(message='User create failed')
     if not result['status']:
         current_app.logger.warning('Create user ({}, {}) error: {}'.format(
             username, email, result['msg']))
         raise UserCreateDuplicate(message=result['msg'])
 
-    history = History(msg='Created user {0}'.format(user.username),
-                      created_by=current_user.username)
-    history.add()
+    record_user_event(
+        f'Created user {user.username}',
+        user.username,
+        current_user.username,
+    )
     return jsonify(user_single_schema.dump(user)), 201
 
 
@@ -777,33 +897,32 @@ def api_update_user(user_id):
     """
     Update existing user
     """
-    data = request.get_json()
-    username = data['username'] if 'username' in data else None
-    password = data['password'] if 'password' in data else None
+    data = _request_json_object()
+    username = data.get('username', None)
+    password = data.get('password', None)
     plain_text_password = (
-        data['plain_text_password']
-        if 'plain_text_password' in data
-        else None
+        data.get('plain_text_password', None)
     )
-    firstname = data['firstname'] if 'firstname' in data else None
-    lastname = data['lastname'] if 'lastname' in data else None
-    email = data['email'] if 'email' in data else None
-    otp_secret = data['otp_secret'] if 'otp_secret' in data else None
-    confirmed = data['confirmed'] if 'confirmed' in data else None
-    role_name = data['role_name'] if 'role_name' in data else None
-    role_id = data['role_id'] if 'role_id' in data else None
+    firstname = data.get('firstname', None)
+    lastname = data.get('lastname', None)
+    email = data.get('email', None)
+    otp_secret = data.get('otp_secret', None)
+    confirmed = _user_confirmed(data.get('confirmed'))
+    role_name = data.get('role_name', None)
+    role_id = data.get('role_id', None)
 
     user = db.session.get(User, user_id)
     if not user:
-        current_app.logger.debug("User not found for id {}".format(user_id))
+        current_app.logger.debug(f"User not found for id {user_id}")
         abort(404)
+    previous_role_name = user.role.name if user.role else None
     role_change = role_name is not None or role_id is not None
     requested_role = None
     if role_change:
         requested_role_id = get_role_id(role_name, role_id)
         if not requested_role_id:
             current_app.logger.debug(
-                'Invalid role {}/{}'.format(role_name, role_id))
+                f'Invalid role {role_name}/{role_id}')
             abort(400)
         requested_role = db.session.get(Role, requested_role_id)
 
@@ -818,35 +937,59 @@ def api_update_user(user_id):
     if authorization_error:
         raise NotEnoughPrivileges(message=authorization_error)
 
-    if username:
-        if username != user.username:
-            current_app.logger.error(
-                'Cannot change username for {}'.format(user.username)
-            )
-            abort(400)
+    password_change_requested = (
+        password is not None or plain_text_password is not None)
+    if (password_change_requested and user.id == current_user.id
+            and getattr(g, 'basic_auth_method', None) != 'LOCAL'):
+        raise NotEnoughPrivileges(
+            message='Externally authenticated users cannot set a local password')
+
+    if username and username != user.username:
+        current_app.logger.error(
+            f'Cannot change username for {user.username}'
+        )
+        abort(400)
     if password is not None:
         user.password = password
-    user.plain_text_password = plain_text_password or ''
+        if not plain_text_password:
+            user.rotate_session_version()
+    if plain_text_password is not None:
+        user.plain_text_password = plain_text_password or None
+    elif hasattr(user, 'plain_text_password'):
+        user.plain_text_password = None
     if firstname is not None:
         user.firstname = firstname
     if lastname is not None:
         user.lastname = lastname
     if email is not None:
         user.email = email
-    if otp_secret is not None:
+    if otp_secret is not None and otp_secret != (user.otp_secret or ''):
+        caller_is_admin = (
+            getattr(current_user, 'role', None) is not None
+            and current_user.role.name == 'Administrator'
+            and current_user.id != user.id)
+        if not caller_is_admin:
+            raise NotEnoughPrivileges(
+                message='Two-factor authentication can only be changed '
+                        'after presenting the current code on the profile page')
+        if otp_secret and not secret_meets_enrollment_policy(otp_secret):
+            current_app.logger.debug(
+                'Rejecting a two-factor secret below the enrollment policy')
+            abort(400)
         user.otp_secret = otp_secret
+        user.otp_pending_secret = None
         user.otp_last_used = None
     if confirmed is not None:
         user.confirmed = confirmed
     if requested_role is not None:
         user.role_id = requested_role.id
     current_app.logger.debug(
-        "Updating user {} ({})".format(user_id, user.username))
+        f"Updating user {user_id} ({user.username})")
     try:
         result = user.update_local_user()
     except Exception as e:
-        current_app.logger.error('Create user ({}, {}) error: {}'.format(
-            username, email, e))
+        current_app.logger.error(f'Create user ({username}, {email}) error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         raise UserUpdateFail(message='User update failed')
     if not result['status']:
         current_app.logger.warning('Update user ({}, {}) error: {}'.format(
@@ -856,9 +999,17 @@ def api_update_user(user_id):
         else:
             raise UserCreateFail(message=result['msg'])
 
-    history = History(msg='Updated user {0}'.format(user.username),
+    history = History(msg=f'Updated user {user.username}',
                       created_by=current_user.username)
     history.add()
+    if requested_role is not None and requested_role.name != previous_role_name:
+        record_user_event(
+            f'Change user role of {user.username} to {requested_role.name}',
+            user.username,
+            current_user.username,
+            role=requested_role.name,
+            previous_role=previous_role_name,
+        )
     return '', 204
 
 
@@ -869,12 +1020,17 @@ def api_update_user(user_id):
 def api_delete_user(user_id):
     user = db.session.get(User, user_id)
     if not user:
-        current_app.logger.debug("User not found for id {}".format(user_id))
+        current_app.logger.debug(f"User not found for id {user_id}")
         abort(404)
     if user.id == current_user.id:
-        current_app.logger.debug("Cannot delete self (id {})".format(user_id))
+        current_app.logger.debug(f"Cannot delete self (id {user_id})")
         msg = "Cannot delete self"
         raise UserDeleteFail(message=msg)
+
+    authorization_error = user_update_authorization_error(
+        current_user, target=user)
+    if authorization_error:
+        raise NotEnoughPrivileges(message=authorization_error)
 
     # Remove account associations first
     user_accounts = Account.query.join(AccountUser).join(
@@ -886,10 +1042,9 @@ def api_delete_user(user_id):
     # Then delete the user
     result = user.delete()
     if not result:
-        raise UserDeleteFail("Failed to delete user {}".format(
-            user.username))
+        raise UserDeleteFail(f"Failed to delete user {user.username}")
 
-    history = History(msg='Delete user {0}'.format(user.username),
+    history = History(msg=f'Delete user {user.username}',
                       created_by=current_user.username)
     history.add()
     return '', 204
@@ -901,7 +1056,7 @@ def api_delete_user(user_id):
 @api_role_can('list accounts')
 def api_list_accounts(account_name):
     if current_user.role.name not in ['Administrator', 'Operator']:
-        msg = "{} role cannot list accounts".format(current_user.role.name)
+        msg = f"{current_user.role.name} role cannot list accounts"
         raise NotEnoughPrivileges(message=msg)
     else:
         if account_name is None:
@@ -920,13 +1075,13 @@ def api_list_accounts(account_name):
 @csrf.exempt
 def api_create_account():
     if current_user.role.name not in ['Administrator', 'Operator']:
-        msg = "{} role cannot create accounts".format(current_user.role.name)
+        msg = f"{current_user.role.name} role cannot create accounts"
         raise NotEnoughPrivileges(message=msg)
-    data = request.get_json()
-    name = data['name'] if 'name' in data else None
-    description = data['description'] if 'description' in data else None
-    contact = data['contact'] if 'contact' in data else None
-    mail = data['mail'] if 'mail' in data else None
+    data = _request_json_object()
+    name = data.get('name', None)
+    description = data.get('description', None)
+    contact = data.get('contact', None)
+    mail = data.get('mail', None)
     if not name:
         current_app.logger.debug("Account creation failed: name missing")
         raise InvalidAccountNameException(message="Account name missing")
@@ -935,8 +1090,8 @@ def api_create_account():
     account_exists = Account.query.filter(Account.name == sanitized_name).all()
 
     if len(account_exists) > 0:
-        msg = ("Requested Account {} would be translated to {}"
-               " which already exists").format(name, sanitized_name)
+        msg = (f"Requested Account {name} would be translated to {sanitized_name}"
+               " which already exists")
         current_app.logger.debug(msg)
         raise AccountCreateDuplicate(message=msg)
 
@@ -948,12 +1103,13 @@ def api_create_account():
     try:
         result = account.create_account()
     except Exception as e:
-        current_app.logger.error('Error: {0}'.format(e))
+        current_app.logger.error(f'Error: {e}')
+        current_app.logger.debug("API exception details", exc_info=True)
         raise AccountCreateFail(message='Account create failed')
     if not result['status']:
         raise AccountCreateFail(message=result['msg'])
 
-    history = History(msg='Create account {0}'.format(account.name),
+    history = History(msg=f'Create account {account.name}',
                       created_by=current_user.username)
     history.add()
     return jsonify(account_single_schema.dump(account)), 201
@@ -964,11 +1120,11 @@ def api_create_account():
 @api_role_can('update accounts')
 @csrf.exempt
 def api_update_account(account_id):
-    data = request.get_json()
-    name = data['name'] if 'name' in data else None
-    description = data['description'] if 'description' in data else None
-    contact = data['contact'] if 'contact' in data else None
-    mail = data['mail'] if 'mail' in data else None
+    data = _request_json_object()
+    name = data.get('name', None)
+    description = data.get('description', None)
+    contact = data.get('contact', None)
+    mail = data.get('mail', None)
 
     account = db.session.get(Account, account_id)
 
@@ -991,11 +1147,11 @@ def api_update_account(account_id):
         account.mail = mail
 
     current_app.logger.debug(
-        "Updating account {} ({})".format(account_id, account.name))
+        f"Updating account {account_id} ({account.name})")
     result = account.update_account()
     if not result['status']:
         raise AccountUpdateFail(message=result['msg'])
-    history = History(msg='Update account {0}'.format(account.name),
+    history = History(msg=f'Update account {account.name}',
                       created_by=current_user.username)
     history.add()
     return '', 204
@@ -1022,12 +1178,12 @@ def api_delete_account(account_id):
         Domain().update()
 
     current_app.logger.debug(
-        "Deleting account {} ({})".format(account_id, account.name))
+        f"Deleting account {account_id} ({account.name})")
     result = account.delete_account()
     if not result:
         raise AccountDeleteFail(message=result['msg'])
 
-    history = History(msg='Delete account {0}'.format(account.name),
+    history = History(msg=f'Delete account {account.name}',
                       created_by=current_user.username)
     history.add()
     return '', 204
@@ -1063,12 +1219,10 @@ def api_add_account_user(account_id, user_id):
     if not user:
         abort(404)
     if not account.add_user(user):
-        raise AccountUpdateFail("Cannot add user {} to {}".format(
-            user.username, account.name))
+        raise AccountUpdateFail(f"Cannot add user {user.username} to {account.name}")
 
     history = History(
-        msg='Add {} user privileges on {}'.format(
-            user.username, account.name),
+        msg=f'Add {user.username} user privileges on {account.name}',
         created_by=current_user.username)
     history.add()
     return '', 204
@@ -1097,12 +1251,10 @@ def api_remove_account_user(account_id, user_id):
     if not user_list:
         abort(404)
     if not account.remove_user(user):
-        raise AccountUpdateFail("Cannot remove user {} from {}".format(
-            user.username, account.name))
+        raise AccountUpdateFail(f"Cannot remove user {user.username} from {account.name}")
 
     history = History(
-        msg='Revoke {} user privileges on {}'.format(
-            user.username, account.name),
+        msg=f'Revoke {user.username} user privileges on {account.name}',
         created_by=current_user.username)
     history.add()
     return '', 204
@@ -1139,6 +1291,12 @@ def api_zone_cryptokey(server_id, zone_id, cryptokey_id):
 @apikey_can_access_domain
 @csrf.exempt
 def api_zone_subpath_forward(server_id, zone_id, subpath):
+    if subpath.strip('/') == 'export':
+        if request.method != 'GET':
+            abort(405)
+        if not export_allowed(g.apikey.role.name):
+            raise NotEnoughPrivileges()
+        return zone_download(zone_id, export_zone(zone_id, server_id))
     resp = helper.forward_request()
     return resp.content, resp.status_code, resp.headers.items()
 
@@ -1167,23 +1325,23 @@ def api_zone_forward(server_id, zone_id):
             if request.method in ['POST', 'PATCH']:
                 data = request.get_json(force=True)
                 history = History(
-                    msg='Apply record changes to zone {0}'.format(zone_id.rstrip('.')),
-                    detail = json.dumps({
+                    msg='Apply record changes to zone {}'.format(zone_id.rstrip('.')),
+                    detail = json.dumps(normalize_history_detail({
                         'domain': zone_id.rstrip('.'),
                         'add_rrsets': list(filter(lambda r: r['changetype'] == "REPLACE", data['rrsets'])),
                         'del_rrsets': list(filter(lambda r: r['changetype'] == "DELETE", data['rrsets']))
-                    }),
+                    })),
                     created_by=created_by_value,
                     domain_id=Domain().get_id_by_name(zone_id.rstrip('.')))
                 history.add()
             elif request.method == 'DELETE':
-                history = History(msg='Deleted zone {0}'.format(zone_id.rstrip('.')),
+                history = History(msg='Deleted zone {}'.format(zone_id.rstrip('.')),
                                   detail='',
                                   created_by=created_by_value,
                                   domain_id=Domain().get_id_by_name(zone_id.rstrip('.')))
                 history.add()
             elif request.method != 'GET':
-                history = History(msg='Updated zone {0}'.format(zone_id.rstrip('.')),
+                history = History(msg='Updated zone {}'.format(zone_id.rstrip('.')),
                                   detail='',
                                   created_by=created_by_value,
                                   domain_id=Domain().get_id_by_name(zone_id.rstrip('.')))
@@ -1221,7 +1379,7 @@ def api_create_zone(server_id):
         domain = Domain()
         domain.update()
 
-        history = History(msg='Add zone {0}'.format(
+        history = History(msg='Add zone {}'.format(
             data['name'].rstrip('.')),
             detail=json.dumps(data),
             created_by=created_by_value,
@@ -1258,7 +1416,7 @@ def api_get_zones(server_id):
 
 @api_bp.route('/servers', methods=['GET'])
 @apikey_auth
-@apikey_is_admin
+@apikey_is_operator
 def api_server_forward():
     resp = helper.forward_request()
     return resp.content, resp.status_code, resp.headers.items()
@@ -1266,7 +1424,7 @@ def api_server_forward():
 
 @api_bp.route('/servers/<string:server_id>', methods=['GET'])
 @apikey_auth
-@apikey_is_admin
+@apikey_is_operator
 def api_server_config_forward(server_id):
     resp = helper.forward_request()
     return resp.content, resp.status_code, resp.headers.items()
@@ -1301,9 +1459,19 @@ def health():
 
     try:
         domain.get_domain_info(domain_to_query.name)
-    except Exception as e:
-        current_app.logger.error(
-            "Health Check - Failed to query authoritative server for zone {}".format(domain_to_query.name))
+    except Exception:
+        current_app.logger.exception(
+            f"Health Check - Failed to query authoritative server for zone {domain_to_query.name}")
         return make_response("Down", 503)
 
     return make_response("Up", 200)
+
+
+@api_bp.route('/servers/<string:server_id>/zones/<string:zone_id>/export',
+              methods=['GET'])
+@apikey_auth
+@apikey_can_access_domain
+def api_zone_export(server_id, zone_id):
+    if not export_allowed(g.apikey.role.name):
+        raise NotEnoughPrivileges()
+    return zone_download(zone_id, export_zone(zone_id, server_id))

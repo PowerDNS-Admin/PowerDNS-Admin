@@ -15,7 +15,7 @@ from tests.conftest import user_apikey_data, load_data
 
 class TestUnitApiZoneUserApiKey(object):
     @pytest.fixture
-    def common_data_mock(self, app):
+    def common_data_mock(self, app, initial_data):
         with app.app_context():
             self.google_setting_patcher = patch(
                 'powerdnsadmin.services.google.Setting',
@@ -84,6 +84,7 @@ class TestUnitApiZoneUserApiKey(object):
             self.mock_record_model_setting.return_value.get.side_effect = load_data
             self.mock_server_model_setting.return_value.get.side_effect = load_data
             self.mock_decorators_setting.return_value.get.side_effect = load_data
+            self.mock_setting.return_value.get.side_effect = load_data
 
             data = user_apikey_data()
             domain = Domain(name=data['domains'][0])

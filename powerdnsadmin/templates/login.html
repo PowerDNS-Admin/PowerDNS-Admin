@@ -35,7 +35,7 @@
                 </div>
             {% endif %}
             {% if SETTING.get('ldap_enabled') or SETTING.get('local_db_enabled') %}
-                <form action="" method="post" class="needs-validation" novalidate>
+                <form action="{{ url_for('index.login') }}" method="post" class="needs-validation" novalidate>
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     {% if otp_required %}
                         <p class="login-box-msg">Enter the authentication code for {{ username }}.</p>
@@ -95,15 +95,7 @@
                             </div>
                         {% endif %}
                         <div class="row">
-                            <div class="col-8">
-                                <div class="form-check">
-                                    <input class="form-check-input" type="checkbox" name="remember" id="remember">
-                                    <label class="form-check-label" for="remember">
-                                        Remember Me
-                                    </label>
-                                </div>
-                            </div>
-                            <div class="col-4">
+                            <div class="col-12">
                                 <button type="submit" class="btn btn-primary w-100">Sign In</button>
                             </div>
                         </div>

@@ -15,7 +15,7 @@ from tests.conftest import admin_apikey_data, load_data
 
 class TestUnitApiZoneAdminApiKey(object):
     @pytest.fixture
-    def common_data_mock(self, app):
+    def common_data_mock(self, app, initial_data):
         with app.app_context():
             self.google_setting_patcher = patch(
                 'powerdnsadmin.services.google.Setting',

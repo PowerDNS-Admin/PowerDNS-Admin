@@ -1,25 +1,95 @@
-import os
-import base64
 import time
-import traceback
-import bcrypt
-import pyotp
-import ldap
-import ldap.filter
 from collections import OrderedDict
-from flask import current_app
-from flask_login import AnonymousUserMixin
-from sqlalchemy import func, orm
-from sqlalchemy.exc import IntegrityError
-import qrcode as qrc
-import qrcode.image.svg as qrc_svg
 from io import BytesIO
 
+import bcrypt
+import ldap
+import ldap.filter
+import pyotp
+import qrcode as qrc
+import qrcode.image.svg as qrc_svg
+from flask import current_app, has_request_context, session
+from flask_login import AnonymousUserMixin
+from sqlalchemy import func, orm
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+from ..lib.totp import OTP_SECRET_MAX_LENGTH, LegacyTOTP, secret_is_legacy_length
+from .account_user import AccountUser
 from .base import db
+from .domain_user import DomainUser
 from .role import Role
 from .setting import Setting
-from .domain_user import DomainUser
-from .account_user import AccountUser
+
+
+def _ldap_timeout_seconds():
+    """Full directory timeout used when no authentication deadline is active."""
+    from ..lib.auth_throttle import inflight_lease_seconds
+
+    configured = current_app.config.get('AUTH_LDAP_TIMEOUT')
+    if configured is None:
+        return inflight_lease_seconds()
+    try:
+        return max(1, int(configured))
+    except (TypeError, ValueError):
+        return inflight_lease_seconds()
+
+
+def _ldap_remaining_seconds():
+    """Seconds this directory call may use.
+
+    Inside a password check every bind, search, and result wait shares one
+    deadline. The next call receives only what that deadline has left.
+    """
+    from ..lib.auth_throttle import remaining_authentication_seconds
+
+    remaining = remaining_authentication_seconds()
+    if remaining is None:
+        return float(_ldap_timeout_seconds())
+    if remaining <= 0:
+        raise ldap.TIMEOUT({'desc': 'Timed out'})
+    return remaining
+
+
+def _ldap_apply_timeout(conn):
+    """Bound the next LDAP call by the time still left.
+
+    A connection stub with no options and no authentication deadline has
+    nothing to arm. That keeps directory-free unit tests off the clock.
+    """
+    from ..lib.auth_throttle import remaining_authentication_seconds
+
+    set_option = getattr(conn, 'set_option', None)
+    if set_option is None and remaining_authentication_seconds() is None:
+        return None
+    remaining = _ldap_remaining_seconds()
+    if set_option is not None:
+        set_option(ldap.OPT_NETWORK_TIMEOUT, float(remaining))
+        set_option(ldap.OPT_TIMEOUT, remaining)
+    return remaining
+
+
+def _reraise_auth_limit(exc):
+    """Let a closed budget or a missing limiter reach the HTTP layer."""
+    from ..lib.auth_throttle import AuthenticationThrottled, ThrottleStoreUnavailable
+
+    if isinstance(exc, (AuthenticationThrottled, ThrottleStoreUnavailable)):
+        raise exc
+
+
+def _totp_matching_timecode(secret, token):
+    """Return the accepted TOTP timecode for a secret, or ``None``."""
+    try:
+        totp = LegacyTOTP(secret)
+    except (TypeError, ValueError):
+        return None
+    current_timecode = int(time.time()) // totp.interval
+
+    for offset in (0, -1, 1):
+        candidate_timecode = current_timecode + offset
+        candidate = totp.at(candidate_timecode * totp.interval)
+        if pyotp.utils.strings_equal(str(token), candidate):
+            return candidate_timecode
+    return None
 
 
 class Anonymous(AnonymousUserMixin):
@@ -34,9 +104,17 @@ class User(db.Model):
     firstname = db.Column(db.String(64))
     lastname = db.Column(db.String(64))
     email = db.Column(db.String(128))
-    otp_secret = db.Column(db.String(16))
+    otp_secret = db.Column(db.String(OTP_SECRET_MAX_LENGTH))
+    otp_pending_secret = db.Column(db.String(OTP_SECRET_MAX_LENGTH))
     otp_last_used = db.Column(db.BigInteger)
-    confirmed = db.Column(db.SmallInteger, nullable=False, default=0)
+    otp_failed_attempts = db.Column(
+        db.Integer, nullable=False, default=0, server_default='0')
+    otp_locked_until = db.Column(db.DateTime, nullable=True)
+    otp_lockouts = db.Column(
+        db.Integer, nullable=False, default=0, server_default='0')
+    session_version = db.Column(
+        db.Integer, nullable=False, default=0, server_default='0')
+    confirmed = db.Column(db.Boolean, nullable=False, default=False)
     role_id = db.Column(db.Integer, db.ForeignKey('role.id'))
     role = db.relationship('Role', back_populates="users", lazy=True)
     accounts = None
@@ -51,6 +129,7 @@ class User(db.Model):
                  role_id=None,
                  email=None,
                  otp_secret=None,
+                 otp_pending_secret=None,
                  otp_last_used=None,
                  confirmed=False,
                  reload_info=True):
@@ -63,6 +142,7 @@ class User(db.Model):
         self.role_id = role_id
         self.email = email
         self.otp_secret = otp_secret
+        self.otp_pending_secret = otp_pending_secret
         self.otp_last_used = otp_last_used
         self.confirmed = confirmed
 
@@ -78,8 +158,10 @@ class User(db.Model):
                 self.email = user_info.email
                 self.role_id = user_info.role_id
                 self.otp_secret = user_info.otp_secret
+                self.otp_pending_secret = user_info.otp_pending_secret
                 self.otp_last_used = user_info.otp_last_used
                 self.confirmed = user_info.confirmed
+                self.session_version = user_info.session_version
 
     def is_authenticated(self):
         return True
@@ -93,24 +175,36 @@ class User(db.Model):
     def get_id(self):
         return str(self.id)
 
+    def rotate_session_version(self):
+        """Invalidate every other login for this account.
+
+        The request that changed the password keeps its own session by
+        storing the new version. Sessions that still carry the old version
+        fail in ``load_user``.
+        """
+        self.session_version = (self.session_version or 0) + 1
+        if not has_request_context():
+            return
+        if str(session.get('_user_id') or '') != str(self.id):
+            return
+        session['session_version'] = self.session_version
+        session.modified = True
+
     def __repr__(self):
-        return '<User {0}>'.format(self.username)
+        return f'<User {self.username}>'
+
+    def _totp_uri(self, secret):
+        return "otpauth://totp/{}:{}?secret={}&issuer=PowerDNS-Admin".format(
+            Setting().get('site_name'), self.username, secret)
 
     def get_totp_uri(self):
-        return "otpauth://totp/{0}:{1}?secret={2}&issuer=PowerDNS-Admin".format(
-            Setting().get('site_name'), self.username, self.otp_secret)
+        return self._totp_uri(self.otp_secret)
+
+    def get_pending_totp_uri(self):
+        return self._totp_uri(self.otp_pending_secret)
 
     def verify_totp(self, token):
-        totp = pyotp.TOTP(self.otp_secret)
-        current_timecode = int(time.time()) // totp.interval
-
-        matched_timecode = None
-        for offset in (0, -1, 1):
-            candidate_timecode = current_timecode + offset
-            candidate = totp.at(candidate_timecode * totp.interval)
-            if pyotp.utils.strings_equal(str(token), candidate):
-                matched_timecode = candidate_timecode
-                break
+        matched_timecode = _totp_matching_timecode(self.otp_secret, token)
 
         if self.id is None or matched_timecode is None:
             return False
@@ -126,6 +220,145 @@ class User(db.Model):
         db.session.commit()
         return claimed == 1
 
+    def otp_secret_pending_confirmation(self):
+        """A generated secret is waiting for the user to confirm it.
+
+        Only this pending secret may be rendered as a QR code or manual key.
+        A populated ``otp_secret`` is active regardless of whether a login has
+        consumed a code yet, so it must never be disclosed as enrollment data.
+        """
+        return bool(self.otp_pending_secret) and not bool(self.otp_secret)
+
+    def begin_otp_enrollment(self):
+        """Create or return the inactive secret awaiting confirmation.
+
+        The active secret is deliberately left empty while enrollment is
+        pending. Concurrent first-click requests converge on whichever secret
+        was committed first instead of overwriting one another.
+        """
+        for _attempt in range(2):
+            user = User.query.filter(User.username == self.username).first()
+            if user is None:
+                return None
+            db.session.refresh(user)
+            if user.otp_secret:
+                return None
+            if user.otp_pending_secret:
+                self.otp_pending_secret = user.otp_pending_secret
+                return user.otp_pending_secret
+
+            secret = pyotp.random_base32()
+            claimed = User.query.filter(
+                User.id == user.id,
+                db.or_(User.otp_pending_secret.is_(None),
+                       User.otp_pending_secret == ''),
+                db.or_(User.otp_secret.is_(None), User.otp_secret == ''),
+            ).update(
+                {User.otp_pending_secret: secret},
+                synchronize_session=False,
+            )
+            try:
+                db.session.commit()
+            except Exception:
+                current_app.logger.debug("TOTP transaction failed", exc_info=True)
+                db.session.rollback()
+                return None
+            if claimed == 1:
+                self.otp_pending_secret = secret
+                return secret
+        return None
+
+    def confirm_otp_enrollment(self, token):
+        """Promote the pending secret after a code generated from it matches.
+
+        The conditional write makes the state transition atomic: cancellation,
+        administrative provisioning, or another enrollment change after the
+        code was checked prevents the stale pending secret from replacing the
+        current account state. The confirming timecode becomes ``otp_last_used``
+        so the same code cannot be replayed as the first sign-in code.
+        """
+        user = User.query.filter(User.username == self.username).first()
+        if user is None:
+            return False
+        db.session.refresh(user)
+        if user.otp_secret or not user.otp_pending_secret:
+            return False
+
+        pending_secret = user.otp_pending_secret
+        matched_timecode = _totp_matching_timecode(pending_secret, token)
+        if matched_timecode is None:
+            return False
+
+        claimed = User.query.filter(
+            User.id == user.id,
+            User.otp_pending_secret == pending_secret,
+            db.or_(User.otp_secret.is_(None), User.otp_secret == ''),
+        ).update(
+            {
+                User.otp_secret: pending_secret,
+                User.otp_pending_secret: None,
+                User.otp_last_used: matched_timecode,
+            },
+            synchronize_session=False,
+        )
+        try:
+            db.session.commit()
+        except Exception:
+            current_app.logger.debug("TOTP transaction failed", exc_info=True)
+            db.session.rollback()
+            return False
+        if claimed != 1:
+            return False
+
+        self.otp_secret = pending_secret
+        self.otp_pending_secret = None
+        self.otp_last_used = matched_timecode
+        return True
+
+    def cancel_otp_enrollment(self):
+        """Discard an inactive pending secret without touching active MFA."""
+        user = User.query.filter(User.username == self.username).first()
+        if user is None:
+            return False
+        user.otp_pending_secret = None
+        try:
+            db.session.commit()
+        except Exception:
+            current_app.logger.debug("TOTP transaction failed", exc_info=True)
+            db.session.rollback()
+            return False
+        self.otp_pending_secret = None
+        return True
+
+    def disable_otp(self):
+        """Remove active MFA and any incomplete enrollment for this user."""
+        user = User.query.filter(User.username == self.username).first()
+        if user is None:
+            return False
+        user.otp_secret = ''
+        user.otp_pending_secret = None
+        user.otp_last_used = None
+        try:
+            db.session.commit()
+        except Exception:
+            current_app.logger.debug("TOTP transaction failed", exc_info=True)
+            db.session.rollback()
+            return False
+        self.otp_secret = ''
+        self.otp_pending_secret = None
+        self.otp_last_used = None
+        return True
+
+    @property
+    def otp_secret_is_legacy(self):
+        """The enrolled secret sits below the strict decoded-length floor.
+
+        Computed from the secret itself, so it can never drift out of sync
+        the way a stored flag could. Legacy enrollments keep verifying but
+        are the ones a future forced re-enrollment cutover would target.
+        """
+        return secret_is_legacy_length(self.otp_secret)
+
     def get_hashed_password(self, plain_text_password=None):
         # Hash a password for the first time
         #   (Using bcrypt, the salt is saved into the hash itself)
@@ -137,10 +370,11 @@ class User(db.Model):
 
     def check_password(self, hashed_password):
         # Check hashed password. Using bcrypt, the salt is saved into the hash itself
-        if hasattr(self, "plain_text_password"):
-            if self.plain_text_password != None:
-                return bcrypt.checkpw(self.plain_text_password.encode('utf-8'),
-                                     hashed_password.encode('utf-8'))
+        # Never authenticate an empty password, including against a legacy
+        # blank-password hash. GUI and Basic-authenticated routes share this.
+        if getattr(self, 'plain_text_password', None):
+            return bcrypt.checkpw(self.plain_text_password.encode('utf-8'),
+                                  hashed_password.encode('utf-8'))
         return False
 
     def get_user_info_by_id(self):
@@ -159,7 +393,15 @@ class User(db.Model):
         conn.set_option(ldap.OPT_X_TLS_DEMAND, True)
         conn.set_option(ldap.OPT_DEBUG_LEVEL, 255)
         conn.protocol_version = ldap.VERSION3
+        _ldap_apply_timeout(conn)
         return conn
+
+    def _ldap_simple_bind(self, conn, username, password):
+        """Bind, then wait only for the time still left on this check."""
+        _ldap_apply_timeout(conn)
+        msgid = conn.simple_bind(username, password)
+        timeout = _ldap_apply_timeout(conn)
+        return conn.result(msgid, all=1, timeout=timeout)
 
     def escape_filter_chars(self, filter_str):
         """
@@ -177,19 +419,25 @@ class User(db.Model):
         try:
             conn = self.ldap_init_conn()
             if Setting().get('ldap_type') == 'ad':
-                conn.simple_bind_s(
-                    "{0}@{1}".format(self.username,
+                self._ldap_simple_bind(
+                    conn,
+                    "{}@{}".format(self.username,
                                      Setting().get('ldap_domain')),
                     self.password)
             else:
-                conn.simple_bind_s(Setting().get('ldap_admin_username'),
-                                   Setting().get('ldap_admin_password'))
+                self._ldap_simple_bind(
+                    conn,
+                    Setting().get('ldap_admin_username'),
+                    Setting().get('ldap_admin_password'))
+            _ldap_apply_timeout(conn)
             ldap_result_id = conn.search(baseDN, searchScope, searchFilter,
                                          retrieveAttributes)
             result_set = []
 
             while 1:
-                result_type, result_data = conn.result(ldap_result_id, 0)
+                timeout = _ldap_apply_timeout(conn)
+                result_type, result_data = conn.result(
+                    ldap_result_id, 0, timeout=timeout)
                 if (result_data == []):
                     break
                 else:
@@ -199,19 +447,108 @@ class User(db.Model):
 
         except ldap.LDAPError as e:
             current_app.logger.error(e)
-            current_app.logger.debug('baseDN: {0}'.format(baseDN))
-            current_app.logger.debug(traceback.format_exc())
+            current_app.logger.debug(f'baseDN: {baseDN}')
+            current_app.logger.debug("LDAP exception details", exc_info=True)
+
+    def ldap_user_filter(self, username_attribute, basic_filter):
+        """Build a user search filter without letting the username change it.
+
+        Characters such as ``*``, ``(`` and ``)`` are data in the username
+        value. Left unescaped, a login name can close the assertion and match
+        a different directory entry, whose groups are then copied onto the
+        account that signed in.
+        """
+        escaped_username = ldap.filter.escape_filter_chars(self.username or '')
+        return f"(&({username_attribute}={escaped_username}){basic_filter})"
+
+    def ldap_entry_username(self, entry, username_attribute):
+        """Return the username attribute from one LDAP search entry."""
+        try:
+            attributes = entry[0][1]
+        except (IndexError, TypeError):
+            return None
+        if not attributes or not username_attribute:
+            return None
+
+        values = attributes.get(username_attribute)
+        if values is None:
+            wanted = username_attribute.lower()
+            for name, candidate in attributes.items():
+                if name.lower() == wanted:
+                    values = candidate
+                    break
+        if not values:
+            return None
+
+        value = values[0]
+        if isinstance(value, bytes):
+            value = value.decode('utf-8')
+        return value
+
+    def ldap_entry_matches_username(self, entry, username_attribute):
+        found = self.ldap_entry_username(entry, username_attribute)
+        return (found is not None
+                and found.lower() == (self.username or '').lower())
 
     def ldap_auth(self, ldap_username, password):
+        # An empty password makes many directories accept the bind as
+        # anonymous and report success. That must not count as this user.
+        if password is None or password == '':
+            current_app.logger.error(
+                'Rejecting LDAP authentication with an empty password')
+            return False
         try:
             conn = self.ldap_init_conn()
-            conn.simple_bind_s(ldap_username, password)
+            self._ldap_simple_bind(conn, ldap_username, password)
+            if not self._ldap_bind_identified_user(conn):
+                current_app.logger.error(
+                    f'LDAP bind did not authenticate directory user "{self.username}"'
+                    )
+                return False
             return True
         except ldap.LDAPError as e:
             current_app.logger.error(e)
             return False
 
+    def _ldap_bind_identified_user(self, conn):
+        try:
+            _ldap_apply_timeout(conn)
+            who = conn.whoami_s()
+        except ldap.TIMEOUT:
+            raise
+        except ldap.LDAPError:
+            # The password was present and the bind succeeded. A server
+            # without WhoAmI support has nothing further to check.
+            return True
+        if not who:
+            return False
+        normalized = who.strip().lower()
+        return normalized not in ('dn:', 'u:', 'anonymous')
+
     def is_validate(self, method, src_ip='', trust_user=False):
+        """Validate a password, after the shared attempt limits."""
+        from ..lib.auth_throttle import PasswordAttempt, authentication_source
+
+        source = authentication_source(src_ip)
+        self._auth_source = source
+        with PasswordAttempt(
+                self.username, getattr(self, 'password', None),
+                trust_user, source) as attempt:
+            if attempt.skip:
+                return False
+            return self._validate_credentials(method, src_ip, trust_user)
+
+    def _password_accepted(self):
+        from ..lib.auth_throttle import note_correct_password
+        note_correct_password(
+            self.username, getattr(self, '_auth_source', 'unknown'))
+
+    def _password_rejected(self):
+        from ..lib.auth_throttle import note_wrong_password
+        note_wrong_password(
+            self.username, getattr(self, '_auth_source', 'unknown'))
+
+    def _validate_credentials(self, method, src_ip='', trust_user=False):
         """
         Validate user credential
         """
@@ -225,17 +562,20 @@ class User(db.Model):
                 if trust_user or (user_info.password and self.check_password(
                         user_info.password)):
                     current_app.logger.info(
-                        'User "{0}" logged in successfully. Authentication request from {1}'
-                        .format(self.username, src_ip))
+                        f'User "{self.username}" logged in successfully. Authentication request from {src_ip}'
+                        )
+                    if not trust_user:
+                        self._password_accepted()
                     return True
                 current_app.logger.error(
-                    'User "{0}" inputted a wrong password. Authentication request from {1}'
-                    .format(self.username, src_ip))
+                    f'User "{self.username}" inputted a wrong password. Authentication request from {src_ip}'
+                    )
+                self._password_rejected()
                 return False
 
             current_app.logger.warning(
-                'User "{0}" does not exist. Authentication request from {1}'.
-                format(self.username, src_ip))
+                f'User "{self.username}" does not exist. Authentication request from {src_ip}')
+            self._password_rejected()
             return False
 
         if method == 'LDAP':
@@ -252,65 +592,82 @@ class User(db.Model):
 
             # validate AD user password
             if Setting().get('ldap_type') == 'ad' and not trust_user:
-                ldap_username = "{0}@{1}".format(self.username,
+                ldap_username = "{}@{}".format(self.username,
                                                  Setting().get('ldap_domain'))
                 if not self.ldap_auth(ldap_username, self.password):
                     current_app.logger.error(
-                        'User "{0}" input a wrong LDAP password. Authentication request from {1}'
-                        .format(self.username, src_ip))
+                        f'User "{self.username}" input a wrong LDAP password. Authentication request from {src_ip}'
+                        )
+                    self._password_rejected()
                     return False
+                self._password_accepted()
 
-            searchFilter = "(&({0}={1}){2})".format(LDAP_FILTER_USERNAME,
-                                                    self.username,
-                                                    LDAP_FILTER_BASIC)
-            current_app.logger.debug('Ldap searchFilter {0}'.format(searchFilter))
+            searchFilter = self.ldap_user_filter(
+                LDAP_FILTER_USERNAME, LDAP_FILTER_BASIC)
+            current_app.logger.debug(f'Ldap searchFilter {searchFilter}')
 
             ldap_result = self.ldap_search(searchFilter, LDAP_BASE_DN)
-            current_app.logger.debug('Ldap search result: {0}'.format(ldap_result))
+            current_app.logger.debug(f'Ldap search result: {ldap_result}')
 
             if not ldap_result:
                 current_app.logger.warning(
-                    'LDAP User "{0}" does not exist. Authentication request from {1}'
-                    .format(self.username, src_ip))
+                    f'LDAP User "{self.username}" does not exist. Authentication request from {src_ip}'
+                    )
+                if not trust_user and LDAP_TYPE != 'ad':
+                    self._password_rejected()
+                return False
+            elif not self.ldap_entry_matches_username(
+                    ldap_result[0], LDAP_FILTER_USERNAME):
+                current_app.logger.error(
+                    f'LDAP search for "{self.username}" returned a different account. '
+                    f'Authentication request from {src_ip}'
+                    )
+                if not trust_user and LDAP_TYPE != 'ad':
+                    self._password_rejected()
                 return False
             else:
                 try:
+                    ldap_user_dn = ldap_result[0][0][0]
                     ldap_username = ldap.filter.escape_filter_chars(
-                        ldap_result[0][0][0])
+                        ldap_user_dn)
 
                     if Setting().get('ldap_type') != 'ad' and not trust_user:
-                        # validate ldap user password
-                        if not self.ldap_auth(ldap_username, self.password):
+                        # Bind as the directory entry just verified to be
+                        # this username. The password check rejects an empty
+                        # password, which would otherwise be an anonymous bind.
+                        if not self.ldap_auth(ldap_user_dn, self.password):
                             current_app.logger.error(
-                                'User "{0}" input a wrong LDAP password. Authentication request from {1}'
-                                .format(self.username, src_ip))
+                                f'User "{self.username}" input a wrong LDAP password. Authentication request from {src_ip}'
+                                )
+                            self._password_rejected()
                             return False
+                        self._password_accepted()
 
                     # check if LDAP_GROUP_SECURITY_ENABLED is True
                     # user can be assigned to ADMIN or USER role.
                     if LDAP_GROUP_SECURITY_ENABLED:
                         try:
                             if LDAP_TYPE == 'ldap':
-                                groupSearchFilter = "(&({0}={1}){2})".format(LDAP_FILTER_GROUPNAME, ldap_username, LDAP_FILTER_GROUP)
-                                current_app.logger.debug('Ldap groupSearchFilter {0}'.format(groupSearchFilter))
+                                groupSearchFilter = f"(&({LDAP_FILTER_GROUPNAME}={ldap_username}){LDAP_FILTER_GROUP})"
+                                current_app.logger.debug(f'Ldap groupSearchFilter {groupSearchFilter}')
                                 if (LDAP_ADMIN_GROUP and self.ldap_search(groupSearchFilter, LDAP_ADMIN_GROUP)):
                                     role_name = 'Administrator'
                                     current_app.logger.info(
-                                        'User {0} is part of the "{1}" group that allows admin access to PowerDNS-Admin'
-                                        .format(self.username, LDAP_ADMIN_GROUP))
+                                        f'User {self.username} is part of the "{LDAP_ADMIN_GROUP}" group that allows admin access to PowerDNS-Admin'
+                                        )
                                 elif (LDAP_OPERATOR_GROUP and self.ldap_search(groupSearchFilter, LDAP_OPERATOR_GROUP)):
                                     role_name = 'Operator'
                                     current_app.logger.info(
-                                        'User {0} is part of the "{1}" group that allows operator access to PowerDNS-Admin'
-                                        .format(self.username, LDAP_OPERATOR_GROUP))
+                                        f'User {self.username} is part of the "{LDAP_OPERATOR_GROUP}" group that allows operator access to PowerDNS-Admin'
+                                        )
                                 elif (LDAP_USER_GROUP and self.ldap_search(groupSearchFilter, LDAP_USER_GROUP)):
                                     current_app.logger.info(
-                                        'User {0} is part of the "{1}" group that allows user access to PowerDNS-Admin'
-                                        .format(self.username, LDAP_USER_GROUP))
+                                        f'User {self.username} is part of the "{LDAP_USER_GROUP}" group that allows user access to PowerDNS-Admin'
+                                        )
                                 else:
                                     current_app.logger.error(
-                                        'User {0} is not part of any security groups that allow access to PowerDNS-Admin'
-                                        .format(self.username))
+                                        f'User {self.username} is not part of any security groups that allow access to PowerDNS-Admin'
+                                        )
                                     return False
                             elif LDAP_TYPE == 'ad':
                                 ldap_group_security_roles = OrderedDict(
@@ -373,15 +730,17 @@ class User(db.Model):
                                 current_app.logger.error('Invalid LDAP type')
                                 return False
                         except Exception as e:
+                            _reraise_auth_limit(e)
                             current_app.logger.error(
-                                'LDAP group lookup for user "{0}" has failed. Authentication request from {1}'
-                                .format(self.username, src_ip))
-                            current_app.logger.debug(traceback.format_exc())
+                                f'LDAP group lookup for user "{self.username}" has failed. Authentication request from {src_ip}'
+                                )
+                            current_app.logger.debug("LDAP exception details", exc_info=True)
                             return False
 
                 except Exception as e:
-                    current_app.logger.error('Wrong LDAP configuration. {0}'.format(e))
-                    current_app.logger.debug(traceback.format_exc())
+                    _reraise_auth_limit(e)
+                    current_app.logger.error(f'Wrong LDAP configuration. {e}')
+                    current_app.logger.debug("LDAP exception details", exc_info=True)
                     return False
 
             # create user if not exist in the db
@@ -404,8 +763,8 @@ class User(db.Model):
                             0].decode("utf-8")
                 except Exception as e:
                     current_app.logger.warning(
-                        "Reading ldap data threw an exception {0}".format(e))
-                    current_app.logger.debug(traceback.format_exc())
+                        f"Reading ldap data threw an exception {e}")
+                    current_app.logger.debug("LDAP exception details", exc_info=True)
 
                 # first register user will be in Administrator role
                 if User.query.count() == 0:
@@ -416,12 +775,34 @@ class User(db.Model):
                         name=role_name).first().id
 
                 self.create_user()
-                current_app.logger.info('Created user "{0}" in the DB'.format(
-                    self.username))
+                from ..routes.auth_session import record_user_event
+                record_user_event(
+                    f'Created user {self.username}',
+                    self.username,
+                    'LDAP',
+                    source_ip=src_ip,
+                )
 
             # user already exists in database, set their role based on group membership (if enabled)
             if LDAP_GROUP_SECURITY_ENABLED:
-                self.set_role(role_name)
+                existing = User.query.filter(
+                    User.username == self.username).first()
+                previous_role = None
+                if existing is not None and existing.role is not None:
+                    previous_role = existing.role.name
+                result = self.set_role(role_name)
+                if (result.get('status')
+                        and previous_role is not None
+                        and previous_role != role_name):
+                    from ..routes.auth_session import record_user_event
+                    record_user_event(
+                        f'LDAP authentication set role of {self.username} to {role_name}',
+                        self.username,
+                        'LDAP',
+                        source_ip=src_ip,
+                        role=role_name,
+                        previous_role=previous_role,
+                    )
 
             return True
         else:
@@ -487,7 +868,7 @@ class User(db.Model):
                 'status': False,
                 'msg': 'Username or email address is already in use'
             }
-        except Exception:
+        except SQLAlchemyError:
             db.session.rollback()
             raise
 
@@ -520,10 +901,10 @@ class User(db.Model):
         user.email = self.email
 
         # store new password hash (only if changed)
-        if hasattr(self, "plain_text_password"):
-            if self.plain_text_password:
-                user.password = self.get_hashed_password(
-                    self.plain_text_password).decode("utf-8")
+        if hasattr(self, "plain_text_password") and self.plain_text_password:
+            user.password = self.get_hashed_password(
+                self.plain_text_password).decode("utf-8")
+            user.rotate_session_version()
 
         db.session.commit()
         return {'status': True, 'msg': 'User updated successfully'}
@@ -539,10 +920,10 @@ class User(db.Model):
         user.firstname = self.firstname if self.firstname else user.firstname
         user.lastname = self.lastname if self.lastname else user.lastname
 
-        if hasattr(self, "plain_text_password"):
-            if self.plain_text_password:
-                user.password = self.get_hashed_password(
-                 self.plain_text_password).decode("utf-8")
+        if hasattr(self, "plain_text_password") and self.plain_text_password:
+            user.password = self.get_hashed_password(
+             self.plain_text_password).decode("utf-8")
+            user.rotate_session_version()
 
         if self.email:
             # Can not update to a new email that
@@ -557,21 +938,23 @@ class User(db.Model):
             if user.email != self.email:
                 user.email = self.email
                 if Setting().get('verify_user_email'):
-                    user.confirmed = 0
+                    user.confirmed = False
 
         if enable_otp is not None:
-            user.otp_secret = ""
-            user.otp_last_used = None
-
-        if enable_otp == True:
-            # generate the opt secret key
-            user.otp_secret = base64.b32encode(os.urandom(10)).decode('utf-8')
+            if enable_otp:
+                if not user.otp_secret and not user.otp_pending_secret:
+                    # Generate an inactive secret for verified enrollment.
+                    user.otp_pending_secret = pyotp.random_base32()
+            else:
+                user.otp_secret = ''
+                user.otp_pending_secret = None
+                user.otp_last_used = None
 
         try:
             db.session.add(user)
             db.session.commit()
             return True
-        except Exception:
+        except SQLAlchemyError:
             db.session.rollback()
             return False
 
@@ -595,8 +978,8 @@ class User(db.Model):
     def get_user_domains(self):
         from ..models.base import db
         from .account import Account
-        from .domain import Domain
         from .account_user import AccountUser
+        from .domain import Domain
         from .domain_user import DomainUser
 
         domains = db.session.query(Domain) \
@@ -621,10 +1004,9 @@ class User(db.Model):
             User.query.filter(User.username == self.username).delete()
             db.session.commit()
             return True
-        except Exception as e:
+        except SQLAlchemyError as e:
             db.session.rollback()
-            current_app.logger.error('Cannot delete user {0} from DB. DETAIL: {1}'.format(
-                self.username, e))
+            current_app.logger.error(f'Cannot delete user {self.username} from DB. DETAIL: {e}')
             return False
 
     def revoke_privilege(self, update_user=False):
@@ -641,11 +1023,10 @@ class User(db.Model):
                     AccountUser.query.filter(AccountUser.user_id == user_id).delete()
                 db.session.commit()
                 return True
-            except Exception as e:
+            except SQLAlchemyError as e:
                 db.session.rollback()
                 current_app.logger.error(
-                    'Cannot revoke user {0} privileges. DETAIL: {1}'.format(
-                        self.username, e))
+                    f'Cannot revoke user {self.username} privileges. DETAIL: {e}')
                 return False
         return False
 
@@ -682,12 +1063,18 @@ class User(db.Model):
             accounts.append(q[1])
         return accounts
 
-    def get_qrcode_value(self):
-        img = qrc.make(self.get_totp_uri(),
+    def _qrcode_value(self, totp_uri):
+        img = qrc.make(totp_uri,
                     image_factory=qrc_svg.SvgPathImage)
         stream = BytesIO()
         img.save(stream)
         return stream.getvalue()
+
+    def get_qrcode_value(self):
+        return self._qrcode_value(self.get_totp_uri())
+
+    def get_pending_qrcode_value(self):
+        return self._qrcode_value(self.get_pending_totp_uri())
 
 
     def read_entitlements(self, key):
@@ -697,13 +1084,18 @@ class User(db.Model):
         LDAP_BASE_DN = Setting().get('ldap_base_dn')
         LDAP_FILTER_USERNAME = Setting().get('ldap_filter_username')
         LDAP_FILTER_BASIC = Setting().get('ldap_filter_basic')
-        searchFilter = "(&({0}={1}){2})".format(LDAP_FILTER_USERNAME,
-                                                        self.username,
-                                                        LDAP_FILTER_BASIC)
-        current_app.logger.debug('Ldap searchFilter {0}'.format(searchFilter))
+        searchFilter = self.ldap_user_filter(
+            LDAP_FILTER_USERNAME, LDAP_FILTER_BASIC)
+        current_app.logger.debug(f'Ldap searchFilter {searchFilter}')
         ldap_result = self.ldap_search(searchFilter, LDAP_BASE_DN, [key])
-        current_app.logger.debug('Ldap search result: {0}'.format(ldap_result))
+        current_app.logger.debug(f'Ldap search result: {ldap_result}')
         entitlements=[]
+        if ldap_result and not self.ldap_entry_matches_username(
+                ldap_result[0], LDAP_FILTER_USERNAME):
+            current_app.logger.error(
+                f'LDAP entitlement search for "{self.username}" returned a different account'
+                )
+            return entitlements
         if ldap_result:
             dict=ldap_result[0][0][1]
             if len(dict)!=0:
@@ -711,7 +1103,7 @@ class User(db.Model):
                     entitlements.append(entitlement.decode("utf-8"))
             else:
                 e="Not found value in the autoprovisioning attribute field "
-                current_app.logger.warning("Cannot apply autoprovisioning on user: {}".format(e))
+                current_app.logger.warning(f"Cannot apply autoprovisioning on user: {e}")
         return entitlements
 
     def updateUser(self, Entitlements):
@@ -773,17 +1165,17 @@ def getCorrectEntitlements(Entitlements):
             prefix=[x.lower() for x in prefix]
             if (prefix!=urnArgs):
                 e= "Typo in first part of urn value"
-                current_app.logger.warning("Cannot apply autoprovisioning on user: {}".format(e))
+                current_app.logger.warning(f"Cannot apply autoprovisioning on user: {e}")
                 continue
 
         else:
             e="Entry not a PowerDNS-Admin record"
-            current_app.logger.warning("Cannot apply autoprovisioning on user: {}".format(e))
+            current_app.logger.warning(f"Cannot apply autoprovisioning on user: {e}")
             continue
 
         if len(arguments)<=len(urnArgs)+1: #prefix:powerdns-admin
             e="No value given after the prefix"
-            current_app.logger.warning("Cannot apply autoprovisioning on user: {}".format(e))
+            current_app.logger.warning(f"Cannot apply autoprovisioning on user: {e}")
             continue
 
         entArgs=arguments[arguments.index('powerdns-admin')+1:]
@@ -793,24 +1185,23 @@ def getCorrectEntitlements(Entitlements):
 
         if role not in role_names:
             e="Role given by entry not a role availabe in PowerDNS-Admin. Check for spelling errors"
-            current_app.logger.warning("Cannot apply autoprovisioning on user: {}".format(e))
+            current_app.logger.warning(f"Cannot apply autoprovisioning on user: {e}")
             continue
 
         if len(entArgs)>1:
             if (role!="User"):
                 e="Too many arguments for Admin or Operator"
-                current_app.logger.warning("Cannot apply autoprovisioning on user: {}".format(e))
+                current_app.logger.warning(f"Cannot apply autoprovisioning on user: {e}")
                 continue
             else:
                 if len(entArgs)<=3:
                     if entArgs[1] and not checkIfDomainExists(entArgs[1]):
                         continue
-                    if len(entArgs)==3:
-                        if entArgs[2] and not checkIfAccountExists(entArgs[2]):
-                            continue
+                    if len(entArgs) == 3 and entArgs[2] and not checkIfAccountExists(entArgs[2]):
+                        continue
                 else:
                     e="Too many arguments"
-                    current_app.logger.warning("Cannot apply autoprovisioning on user: {}".format(e))
+                    current_app.logger.warning(f"Cannot apply autoprovisioning on user: {e}")
                     continue
 
         entitlements.append(Entitlement)
@@ -823,7 +1214,7 @@ def checkIfDomainExists(domainName):
     domain= db.session.query(Domain).filter(Domain.name == domainName)
     if len(domain.all())==0:
         e= domainName + " is not found in the database"
-        current_app.logger.warning("Cannot apply autoprovisioning on user: {}".format(e))
+        current_app.logger.warning(f"Cannot apply autoprovisioning on user: {e}")
         return False
     return True
 
@@ -832,7 +1223,7 @@ def checkIfAccountExists(accountName):
     account= db.session.query(Account).filter(Account.name == accountName)
     if len(account.all())==0:
         e= accountName + " is not found in the database"
-        current_app.logger.warning("Cannot apply autoprovisioning on user: {}".format(e))
+        current_app.logger.warning(f"Cannot apply autoprovisioning on user: {e}")
         return False
     return True
 

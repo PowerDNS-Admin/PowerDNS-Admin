@@ -39,7 +39,12 @@
                                 <tbody>
                                 {% for user in users %}
                                     <tr class="odd gradeX">
-                                        <td>{{ user.username }}</td>
+                                        <td>{{ user.username }}
+                                            {% if user.otp_secret_is_legacy %}
+                                                <span class="badge text-bg-warning"
+                                                      title="Two-factor enrollment uses a legacy-strength secret key">legacy 2FA</span>
+                                            {% endif %}
+                                        </td>
                                         <td>{{ user.firstname }}</td>
                                         <td>{{ user.lastname }}</td>
                                         <td>{{ user.email }}</td>

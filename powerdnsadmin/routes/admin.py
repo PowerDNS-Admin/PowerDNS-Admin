@@ -1,32 +1,54 @@
-import json
 import datetime
-import traceback
+import json
 import re
+import traceback
 from base64 import b64encode
-from ast import literal_eval
-from flask import Blueprint, render_template, render_template_string, make_response, url_for, current_app, request, \
-    redirect, jsonify, abort, flash, session
-from flask_login import login_required, current_user
 
-from ..decorators import operator_role_required, admin_role_required, history_access_required
-from ..models.user import User
+from flask import (
+    Blueprint,
+    abort,
+    current_app,
+    flash,
+    jsonify,
+    make_response,
+    redirect,
+    render_template,
+    render_template_string,
+    request,
+    session,
+    url_for,
+)
+from flask_login import current_user, login_required
+
+from ..decorators import (
+    admin_role_required,
+    history_access_required,
+    operator_role_required,
+)
+from ..lib.apikey_authorization import apikey_administration_error, is_exact_role_name
+from ..lib.blank_password import stored_password_is_blank
+from ..lib.errors import ApiKeyCreateFail
+from ..lib.history import get_records, normalize_history_detail, normalize_rrset
+from ..lib.password_login import otp_confirmation_blocked
+from ..lib.schema import ApiPlainKeySchema
+from ..lib.user_authorization import user_update_authorization_error
 from ..models.account import Account
 from ..models.account_user import AccountUser
+from ..models.api_history import ApiHistory
+from ..models.api_key import ApiKey
+from ..models.base import db
+from ..models.domain import Domain
+from ..models.domain_template import DomainTemplate
+from ..models.domain_template_record import DomainTemplateRecord
+from ..models.domain_user import DomainUser
+from ..models.history import History
+from ..models.record import Record
 from ..models.role import Role
 from ..models.server import Server
 from ..models.setting import Setting
-from ..models.history import History
-from ..models.domain import Domain
-from ..models.domain_user import DomainUser
-from ..models.record import Record
-from ..models.domain_template import DomainTemplate
-from ..models.domain_template_record import DomainTemplateRecord
-from ..models.api_key import ApiKey
-from ..models.base import db
-
-from ..lib.errors import ApiKeyCreateFail
-from ..lib.schema import ApiPlainKeySchema
-from ..lib.user_authorization import user_update_authorization_error
+from ..models.system_history import SystemHistory
+from ..models.user import User
+from .auth_session import browser_session_authenticated, record_user_event
 
 apikey_plain_schema = ApiPlainKeySchema(many=True)
 
@@ -50,17 +72,8 @@ def get_record_changes(del_rrset, add_rrset):
         then `old_state` is None, when it's "deletion" then `new_state` is None.
     """
 
-    def get_records(rrset):
-        """For the given RRset return a combined list of records and comments."""
-        if not rrset or 'records' not in rrset:
-            return []
-        records = [dict(record) for record in rrset['records']]
-        for i, record in enumerate(records):
-            if 'comments' in rrset and len(rrset['comments']) > i:
-                record['comment'] = rrset['comments'][i].get('content', None)
-            else:
-                record['comment'] = None
-        return records
+    del_rrset = normalize_rrset(del_rrset) or {}
+    add_rrset = normalize_rrset(add_rrset) or {}
 
     def record_is_unchanged(old, new):
         """Returns True if the old record is not different from the new one."""
@@ -123,8 +136,13 @@ def extract_changelogs_from_history(histories, record_name=None, record_type=Non
         if entry.detail is None:
             continue
         
-        if "add_rrsets" in entry.detail:
-            details = json.loads(entry.detail)
+        if "add_rrsets" in entry.detail or "del_rrsets" in entry.detail:
+            try:
+                details = normalize_history_detail(json.loads(entry.detail))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                current_app.logger.warning(
+                    'Skipping invalid history detail for history %s', entry.id)
+                continue
             if not details['add_rrsets'] and not details['del_rrsets']:
                 continue
         else:  # not a record entry
@@ -141,7 +159,7 @@ def extract_changelogs_from_history(histories, record_name=None, record_type=Non
                 continue
 
         # same record name and type RR are being deleted and created in same entry.
-        del_add_changes = set([(r['name'], r['type']) for r in details['add_rrsets']]).intersection(
+        del_add_changes = {(r['name'], r['type']) for r in details['add_rrsets']}.intersection(
             [(r['name'], r['type']) for r in details['del_rrsets']])
         for del_add_change in del_add_changes:
             changes.append(HistoryRecordEntry(
@@ -177,8 +195,8 @@ class HistoryRecordEntry:
         # search the add_rrset index into the add_rrset set for the key (name, type)
 
         self.history_entry = history_entry
-        self.add_rrset = add_rrset
-        self.del_rrset = del_rrset
+        self.add_rrset = normalize_rrset(add_rrset) or {}
+        self.del_rrset = normalize_rrset(del_rrset) or {}
         self.change_type = change_type  # "*": edit or unchanged, "+" new tuple(name,type), "-" deleted (name,type) tuple
         self.changed_fields = []  # contains a subset of : [ttl, name, type]
         self.changeSet = []  # all changes for the records of this add_rrset-del_rrset pair
@@ -189,10 +207,10 @@ class HistoryRecordEntry:
             self.changed_fields.append("ttl")
 
         elif change_type == "*":  # edit of unchanged
-            if add_rrset['ttl'] != del_rrset['ttl']:
+            if self.add_rrset['ttl'] != self.del_rrset['ttl']:
                 self.changed_fields.append("ttl")
 
-        self.changeSet = get_record_changes(del_rrset, add_rrset)
+        self.changeSet = get_record_changes(self.del_rrset, self.add_rrset)
 
     def toDict(self):
         return {
@@ -206,7 +224,7 @@ class HistoryRecordEntry:
         }
 
     def __eq__(self, obj2):  # used for removal of objects from a list
-        return True if obj2.toDict() == self.toDict() else False
+        return obj2.toDict() == self.toDict()
 
 
 @admin_bp.before_request
@@ -231,9 +249,9 @@ def server_statistics():
     history_number = History.query.count()
 
     if statistics:
-        uptime = list([
+        uptime = next(
             uptime for uptime in statistics if uptime['name'] == 'uptime'
-        ])[0]['value']
+        )['value']
     else:
         uptime = 0
 
@@ -286,10 +304,20 @@ def edit_user(user_username=None):
         user = None
         create = True
 
+    self_password_locked = (
+        not create
+        and user.id == current_user.id
+        and not (
+            browser_session_authenticated()
+            and session.get('authentication_type') == 'LOCAL'
+        )
+    )
+
     if request.method == 'GET':
         return render_template('admin/user/edit.html',
                                user=user,
-                               create=create)
+                               create=create,
+                               self_password_locked=self_password_locked)
 
     elif request.method == 'POST':
         fdata = request.form
@@ -297,37 +325,48 @@ def edit_user(user_username=None):
         if create:
             user_username = fdata.get('username', '').strip()
 
+        password = fdata.get('password', '')
+        if self_password_locked and password:
+            current_app.logger.warning(
+                f'Rejected local password change for externally authenticated user {current_user.username} via admin user editor'
+                )
+            abort(403)
+
         user = User(username=user_username,
-                    plain_text_password=fdata.get('password', ''),
+                    plain_text_password=password,
                     firstname=fdata.get('firstname', '').strip(),
                     lastname=fdata.get('lastname', '').strip(),
                     email=fdata.get('email', '').strip(),
                     reload_info=False)
 
         if create:
-            if not fdata.get('password', ''):
+            if not password:
                 return render_template('admin/user/edit.html',
                                        user=user,
                                        create=create,
                                        blank_password=True)
 
             result = user.create_local_user()
-            history = History(msg='Created user {0}'.format(user.username),
-                              created_by=current_user.username)
+            if result['status']:
+                record_user_event(
+                    f'Created user {user.username}',
+                    user.username,
+                    current_user.username,
+                )
+                return redirect(url_for('admin.manage_user'))
 
         else:
             result = user.update_local_user()
-            history = History(msg='Updated user {0}'.format(user.username),
-                              created_by=current_user.username)
-
-        if result['status']:
-            history.add()
-            return redirect(url_for('admin.manage_user'))
+            if result['status']:
+                History(msg=f'Updated user {user.username}',
+                        created_by=current_user.username).add()
+                return redirect(url_for('admin.manage_user'))
 
         return render_template('admin/user/edit.html',
                                user=user,
                                create=create,
-                               error=result['msg'])
+                               error=result['msg'],
+                               self_password_locked=self_password_locked)
 
 
 @admin_bp.route('/key/edit/<key_id>', methods=['GET', 'POST'])
@@ -338,6 +377,9 @@ def edit_key(key_id=None):
     domains = Domain.query.all()
     accounts = Account.query.all()
     roles = Role.query.all()
+    is_administrator = current_user.role.name == 'Administrator'
+    if not is_administrator:
+        roles = [role for role in roles if role.name != 'Administrator']
     apikey = None
     create = True
     plain_key = None
@@ -360,7 +402,17 @@ def edit_key(key_id=None):
     if request.method == 'POST':
         fdata = request.form
         description = fdata['description']
-        role = fdata.getlist('key_role')[0]
+        role_values = fdata.getlist('key_role')
+        if len(role_values) != 1 or not is_exact_role_name(role_values[0]):
+            abort(400)
+        role = role_values[0]
+        authorization_error = apikey_administration_error(
+            current_user,
+            apikey=apikey,
+            requested_role_name=role,
+            create=create)
+        if authorization_error:
+            abort(403)
         domain_list = fdata.getlist('key_multi_domain')
         account_list = fdata.getlist('key_multi_account')
 
@@ -378,13 +430,13 @@ def edit_key(key_id=None):
                             accounts=account_obj_list)
             try:
                 apikey.create()
-            except Exception as e:
-                current_app.logger.error('Error: {0}'.format(e))
+            except Exception:
+                current_app.logger.exception('Error: ')
                 raise ApiKeyCreateFail(message='Api key create failed')
 
             plain_key = apikey_plain_schema.dump([apikey])[0]["plain_key"]
             plain_key = b64encode(plain_key.encode('utf-8')).decode('utf-8')
-            history_message = "Created API key {0}".format(apikey.id)
+            history_message = f"Created API key {apikey.id}"
 
         # Update existing apikey
         else:
@@ -392,9 +444,9 @@ def edit_key(key_id=None):
                 if role != "User":
                     domain_list, account_list = [], []
                 apikey.update(role, description, domain_list, account_list)
-                history_message = "Updated API key {0}".format(apikey.id)
-            except Exception as e:
-                current_app.logger.error('Error: {0}'.format(e))
+                history_message = f"Updated API key {apikey.id}"
+            except Exception:
+                current_app.logger.exception('Error: ')
 
         history = History(msg=history_message,
                           detail=json.dumps({
@@ -423,18 +475,36 @@ def manage_keys():
     if request.method == 'GET':
         try:
             apikeys = ApiKey.query.all()
-        except Exception as e:
-            current_app.logger.error('Error: {0}'.format(e))
+        except Exception:
+            current_app.logger.exception('Error: ')
             abort(500)
 
-        return render_template('admin/key/manage.html',
-                               keys=apikeys)
+        return render_template(
+            'admin/key/manage.html',
+            keys=apikeys,
+            can_manage_admin_keys=current_user.role.name == 'Administrator')
 
     elif request.method == 'POST':
         jdata = request.json
         if jdata['action'] == 'delete_key':
 
             apikey = db.session.get(ApiKey, jdata['data'])
+            if apikey is None:
+                return make_response(
+                    jsonify({
+                        'status': 'error',
+                        'msg': 'Key does not exist.'
+                    }), 404)
+
+            authorization_error = apikey_administration_error(
+                current_user, apikey=apikey)
+            if authorization_error:
+                return make_response(
+                    jsonify({
+                        'status': 'error',
+                        'msg': authorization_error
+                    }), 403)
+
             try:
                 history_apikey_id = apikey.id
                 history_apikey_role = apikey.role.name
@@ -442,11 +512,11 @@ def manage_keys():
                 history_apikey_domains = [domain.name for domain in apikey.domains]
 
                 apikey.delete()
-            except Exception as e:
-                current_app.logger.error('Error: {0}'.format(e))
+            except Exception:
+                current_app.logger.exception('Error: ')
 
-            current_app.logger.info('Delete API key {0}'.format(apikey.id))
-            history = History(msg='Delete API key {0}'.format(apikey.id),
+            current_app.logger.info(f'Delete API key {apikey.id}')
+            history = History(msg=f'Delete API key {apikey.id}',
                               detail=json.dumps({
                                   'key': history_apikey_id,
                                   'role': history_apikey_role,
@@ -461,6 +531,23 @@ def manage_keys():
                     'status': 'ok',
                     'msg': 'Key has been removed.'
                 }), 200)
+
+
+def _user_management_denied(username):
+    """Block an operator from managing an Administrator account."""
+    if not isinstance(username, str):
+        return None
+    target = User.query.filter(User.username == username).first()
+    if target is None:
+        return None
+    error = user_update_authorization_error(current_user, target=target)
+    if error is None:
+        return None
+    return make_response(
+        jsonify({
+            'status': 'error',
+            'msg': error,
+        }), 400)
 
 
 @admin_bp.route('/manage-user', methods=['GET', 'POST'])
@@ -484,14 +571,26 @@ def manage_user():
             data = jdata['data']
 
             if jdata['action'] == 'user_otp_disable':
+                denied = _user_management_denied(data)
+                if denied is not None:
+                    return denied
+                target = User.query.filter(User.username == data).first()
+                if (target is not None and target.id == current_user.id
+                        and target.otp_secret):
+                    rejected = otp_confirmation_blocked(
+                        target, jdata.get('otp_token'))
+                    if rejected:
+                        return make_response(
+                            jsonify({
+                                'status': 'error',
+                                'msg': rejected,
+                            }), 400)
                 user = User(username=data)
-                result = user.update_profile(enable_otp=False)
+                result = user.disable_otp()
                 if result:
-                    history = History(
-                        msg='Two factor authentication disabled for user {0}'.
-                        format(data),
-                        created_by=current_user.username)
-                    history.add()
+                    from .auth_session import record_two_factor_change
+                    record_two_factor_change(
+                        data, False, created_by=current_user.username)
                     return make_response(
                         jsonify({
                             'status':
@@ -517,6 +616,10 @@ def manage_user():
                             'msg': 'You cannot delete yourself.'
                         }), 400)
 
+                denied = _user_management_denied(data)
+                if denied is not None:
+                    return denied
+
                 # Remove account associations first
                 user_accounts = Account.query.join(AccountUser).join(
                     User).filter(AccountUser.user_id == user.id,
@@ -527,7 +630,7 @@ def manage_user():
                 # Then delete the user
                 result = user.delete()
                 if result:
-                    history = History(msg='Delete user {0}'.format(data),
+                    history = History(msg=f'Delete user {data}',
                                       created_by=current_user.username)
                     history.add()
                     return make_response(
@@ -543,11 +646,14 @@ def manage_user():
                         }), 500)
 
             elif jdata['action'] == 'revoke_user_privileges':
+                denied = _user_management_denied(data)
+                if denied is not None:
+                    return denied
                 user = User(username=data)
                 result = user.revoke_privilege()
                 if result:
                     history = History(
-                        msg='Revoke {0} user privileges'.format(data),
+                        msg=f'Revoke {data} user privileges',
                         created_by=current_user.username)
                     history.add()
                     return make_response(
@@ -587,14 +693,17 @@ def manage_user():
                             'msg': authorization_error,
                         }), 400)
 
+                previous_role = user.role.name if user.role else None
                 user = User(username=username)
                 result = user.set_role(role_name)
                 if result['status']:
-                    history = History(
-                        msg='Change user role of {0} to {1}'.format(
-                            username, role_name),
-                        created_by=current_user.username)
-                    history.add()
+                    record_user_event(
+                        f'Change user role of {username} to {role_name}',
+                        username,
+                        current_user.username,
+                        role=role_name,
+                        previous_role=previous_role,
+                    )
                     return make_response(
                         jsonify({
                             'status': 'ok',
@@ -606,7 +715,7 @@ def manage_user():
                             'status':
                                 'error',
                             'msg':
-                                'Cannot change user role. {0}'.format(
+                                'Cannot change user role. {}'.format(
                                     result['msg'])
                         }), 500)
             else:
@@ -615,9 +724,9 @@ def manage_user():
                         'status': 'error',
                         'msg': 'Action not supported.'
                     }), 400)
-        except Exception as e:
-            current_app.logger.error(
-                'Cannot update user. Error: {0}'.format(e))
+        except Exception:
+            current_app.logger.exception(
+                'Cannot update user. Error: ')
             current_app.logger.debug(traceback.format_exc())
             return make_response(
                 jsonify({
@@ -626,6 +735,21 @@ def manage_user():
                     'msg':
                         'There is something wrong, please contact Administrator.'
                 }), 400)
+
+
+@admin_bp.route('/blank-passwords', methods=['GET'])
+@login_required
+@admin_role_required
+def blank_passwords():
+    """List local accounts whose password hash is the empty string."""
+    users = User.query.order_by(User.username).all()
+    impacted = [
+        user for user in users if stored_password_is_blank(user.password)
+    ]
+    return render_template(
+        'admin/user/blank_passwords.html',
+        users=impacted,
+    )
 
 
 @admin_bp.route('/account/edit/<account_name>', methods=['GET', 'POST'])
@@ -708,8 +832,12 @@ def edit_account(account_name=None):
             result = account.update_account()
 
         if result['status']:
+            # The account name field is disabled when editing, so browsers do
+            # not include it in the submitted form. Use the canonical name on
+            # the account object for both create and edit requests.
+            canonical_account_name = account.name
             account = Account.query.filter(
-                Account.name == fdata['accountname']).first()
+                Account.name == canonical_account_name).first()
             old_domains = Domain.query.filter(Domain.account_id == account.id).all()
 
             for domain_name in new_domain_list:
@@ -722,7 +850,7 @@ def edit_account(account_name=None):
                 if domain.name not in new_domain_list:
                     Domain(name=domain.name).assoc_account(None)
 
-            history = History(msg='{0} account {1}'.format('Create' if create else 'Update', account.name),
+            history = History(msg='{} account {}'.format('Create' if create else 'Update', account.name),
                               created_by=current_user.username)
 
             account.grant_privileges(new_user_list)
@@ -771,7 +899,7 @@ def manage_account():
                 # Then delete the account
                 result = account.delete_account()
                 if result:
-                    history = History(msg='Delete account {0}'.format(data),
+                    history = History(msg=f'Delete account {data}',
                                       created_by=current_user.username)
                     history.add()
                     return make_response(
@@ -791,9 +919,9 @@ def manage_account():
                         'status': 'error',
                         'msg': 'Action not supported.'
                     }), 400)
-        except Exception as e:
-            current_app.logger.error(
-                'Cannot update account. Error: {0}'.format(e))
+        except Exception:
+            current_app.logger.exception(
+                'Cannot update account. Error: ')
             current_app.logger.debug(traceback.format_exc())
             return make_response(
                 jsonify({
@@ -804,7 +932,7 @@ def manage_account():
                 }), 400)
 
 
-class DetailedHistory():
+class DetailedHistory:
     def __init__(self, history, change_set):
         self.history = history
         self.detailed_msg = ""
@@ -814,7 +942,12 @@ class DetailedHistory():
             self.detailed_msg = ""
             return
 
-        detail_dict = json.loads(history.detail)
+        try:
+            detail_dict = json.loads(history.detail)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            current_app.logger.warning(
+                'Skipping invalid history detail for history %s', history.id)
+            return
 
         if 'domain_type' in detail_dict and 'account_id' in detail_dict:  # this is a zone creation
             self.detailed_msg = render_template_string("""
@@ -848,6 +981,24 @@ class DetailedHistory():
                             <td>IP Address:</td>
                             <td>{{ ip_address }}</td>
                         </tr>
+                        {% if attempt %}
+                        <tr>
+                            <td>Failed attempts:</td>
+                            <td>{{ attempt }} of {{ attempt_limit }}</td>
+                        </tr>
+                        {% endif %}
+                        {% if locked_until %}
+                        <tr>
+                            <td>Unlocks:</td>
+                            <td>{{ locked_until }}</td>
+                        </tr>
+                        {% endif %}
+                        {% if path %}
+                        <tr>
+                            <td>Path:</td>
+                            <td>{{ path }}</td>
+                        </tr>
+                        {% endif %}
                     </tbody>
                 </table>
                 """,
@@ -857,7 +1008,46 @@ class DetailedHistory():
                                                        auth_result="success" if detail_dict[
                                                                                     'success'] == 1 else "failure",
                                                        authenticator=detail_dict['authenticator'],
-                                                       ip_address=detail_dict['ip_address'])
+                                                       ip_address=detail_dict['ip_address'],
+                                                       attempt=detail_dict.get('attempt'),
+                                                       attempt_limit=detail_dict.get('attempt_limit'),
+                                                       locked_until=detail_dict.get('locked_until'),
+                                                       path=detail_dict.get('path'))
+
+        elif history.msg.startswith('Two factor authentication enabled') \
+                or history.msg.startswith('Two factor authentication disabled'):
+            self.detailed_msg = render_template_string("""
+                <table class="table table-bordered table-striped">
+                    <tr><td>User:</td><td>{{ username }}</td></tr>
+                    <tr><td>IP Address:</td><td>{{ ip_address }}</td></tr>
+                </table>
+                """,
+                                                       username=DetailedHistory.get_key_val(
+                                                           detail_dict, 'username'),
+                                                       ip_address=DetailedHistory.get_key_val(
+                                                           detail_dict, 'ip_address'))
+
+        elif 'ip_address' in detail_dict and 'username' in detail_dict \
+                and 'authenticator' not in detail_dict:
+            self.detailed_msg = render_template_string("""
+                <table class="table table-bordered table-striped">
+                    <tr><td>User:</td><td>{{ username }}</td></tr>
+                    {% if previous_role %}
+                    <tr><td>Previous role:</td><td>{{ previous_role }}</td></tr>
+                    {% endif %}
+                    {% if role %}
+                    <tr><td>Role:</td><td>{{ role }}</td></tr>
+                    {% endif %}
+                    <tr><td>IP Address:</td><td>{{ ip_address }}</td></tr>
+                </table>
+                """,
+                                                       username=DetailedHistory.get_key_val(
+                                                           detail_dict, 'username'),
+                                                       previous_role=detail_dict.get(
+                                                           'previous_role') or '',
+                                                       role=detail_dict.get('role') or '',
+                                                       ip_address=DetailedHistory.get_key_val(
+                                                           detail_dict, 'ip_address'))
 
         elif 'add_rrsets' in detail_dict:  # this is a zone record change
             self.detailed_msg = ""
@@ -984,43 +1174,10 @@ def convert_histories(histories):
     return detailedHistories
 
 
-@admin_bp.route('/history', methods=['GET', 'POST'])
+@admin_bp.route('/history', methods=['GET'])
 @login_required
 @history_access_required
 def history():
-    if request.method == 'POST':
-        if current_user.role.name != 'Administrator':
-            return make_response(
-                jsonify({
-                    'status': 'error',
-                    'msg': 'You do not have permission to remove history.'
-                }), 401)
-
-        if Setting().get('preserve_history'):
-            return make_response(
-                jsonify({
-                    'status': 'error',
-                    'msg': 'History removal is not allowed (toggle preserve_history in settings).'
-                }), 401)
-
-        h = History()
-        result = h.remove_all()
-        if result:
-            history = History(msg='Remove all histories',
-                              created_by=current_user.username)
-            history.add()
-            return make_response(
-                jsonify({
-                    'status': 'ok',
-                    'msg': 'Changed user role successfully.'
-                }), 200)
-        else:
-            return make_response(
-                jsonify({
-                    'status': 'error',
-                    'msg': 'Can not remove histories.'
-                }), 500)
-
     if request.method == 'GET':
         doms = accounts = users = ""
         if current_user.role.name in ['Administrator', 'Operator']:
@@ -1089,42 +1246,15 @@ def history():
 def from_utc_to_local(local_offset, timeframe):
     offset = str(local_offset * (-1))
     date_split = str(timeframe).split(".")[0]
-    date_converted = datetime.datetime.strptime(date_split, '%Y-%m-%d %H:%M:%S') + datetime.timedelta(
+    date_converted = datetime.datetime.strptime(date_split, '%Y-%m-%d %H:%M:%S').replace(tzinfo=datetime.UTC).replace(tzinfo=None) + datetime.timedelta(
         minutes=int(offset))
     return date_converted
 
 
-@admin_bp.route('/history_table', methods=['GET', 'POST'])
+@admin_bp.route('/history_table', methods=['GET'])
 @login_required
 @history_access_required
 def history_table():  # ajax call data
-
-    if request.method == 'POST':
-        if current_user.role.name != 'Administrator':
-            return make_response(
-                jsonify({
-                    'status': 'error',
-                    'msg': 'You do not have permission to remove history.'
-                }), 401)
-
-        h = History()
-        result = h.remove_all()
-        if result:
-            history = History(msg='Remove all histories',
-                              created_by=current_user.username)
-            history.add()
-            return make_response(
-                jsonify({
-                    'status': 'ok',
-                    'msg': 'Changed user role successfully.'
-                }), 200)
-        else:
-            return make_response(
-                jsonify({
-                    'status': 'error',
-                    'msg': 'Can not remove histories.'
-                }), 500)
-
     detailedHistories = []
     lim = int(Setting().get('max_history_records'))  # max num of records
 
@@ -1158,11 +1288,11 @@ def history_table():  # ajax call data
         min_date = request.args.get('min') if request.args.get('min') != None and len(
             request.args.get('min')) != 0 else None
         if min_date != None:  # get 1 day earlier, to check for timezone errors
-            min_date = str(datetime.datetime.strptime(min_date, '%Y-%m-%d') - datetime.timedelta(days=1))
+            min_date = str(datetime.datetime.strptime(min_date, '%Y-%m-%d').replace(tzinfo=datetime.UTC).replace(tzinfo=None) - datetime.timedelta(days=1))
         max_date = request.args.get('max') if request.args.get('max') != None and len(
             request.args.get('max')) != 0 else None
         if max_date != None:  # get 1 day later, to check for timezone errors
-            max_date = str(datetime.datetime.strptime(max_date, '%Y-%m-%d') + datetime.timedelta(days=1))
+            max_date = str(datetime.datetime.strptime(max_date, '%Y-%m-%d').replace(tzinfo=datetime.UTC).replace(tzinfo=None) + datetime.timedelta(days=1))
         tzoffset = request.args.get('tzoffset') if request.args.get('tzoffset') != None and len(
             request.args.get('tzoffset')) != 0 else None
         changed_by = request.args.get('user_name_filter') if request.args.get('user_name_filter') != None \
@@ -1187,7 +1317,7 @@ def history_table():  # ajax call data
             auth_methods.append("SAML")
 
         if request.args.get('domain_changelog_only_checkbox') != None:
-            changelog_only = True if request.args.get('domain_changelog_only_checkbox') == "on" else False
+            changelog_only = request.args.get('domain_changelog_only_checkbox') == "on"
         else:
             changelog_only = False
 
@@ -1289,17 +1419,8 @@ def history_table():  # ajax call data
                         break
             histories = temp
         elif (changed_by != None or max_date != None) and current_user.role.name in ['Administrator',
-                                                                                     'Operator']:  # select changed by and date filters only
-            histories = base_query.filter(
-                db.and_(
-                    History.created_on <= max_date if max_date != None else True,
-                    History.created_on >= min_date if min_date != None else True,
-                    History.created_by == changed_by if changed_by != None else True
-                )
-            ) \
-                .order_by(History.created_on.desc()).limit(lim).all()
-        elif (
-                changed_by != None or max_date != None):  # special filtering for user because one user does not have access to log-ins logs
+                                                                                     'Operator'] or (
+                changed_by != None or max_date != None):  # select changed by and date filters only
             histories = base_query.filter(
                 db.and_(
                     History.created_on <= max_date if max_date != None else True,
@@ -1339,53 +1460,199 @@ def history_table():  # ajax call data
                                len_histories=len(detailedHistories), lim=lim)
 
 
+def _api_history_like(column, value):
+    escaped = (
+        value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_'))
+    return column.like(f'%{escaped}%', escape='\\')
+
+
+def _api_history_body(raw):
+    if not raw:
+        return ''
+    try:
+        return json.dumps(json.loads(raw), indent=2)
+    except (TypeError, ValueError):
+        return raw
+
+
+@admin_bp.route('/api-history', methods=['GET'])
+@login_required
+@operator_role_required
+def api_history():
+    try:
+        limit = int(Setting().get('max_history_records'))
+    except (TypeError, ValueError):
+        limit = 1000
+    if limit < 1:
+        limit = 1000
+
+    path = (request.args.get('path') or '').strip()[:512]
+    actor = (request.args.get('actor') or '').strip()[:128]
+    method = (request.args.get('method') or '').strip().upper()
+    status = (request.args.get('status') or '').strip()
+    auth_type = (request.args.get('auth_type') or '').strip()
+    outcome = (request.args.get('outcome') or '').strip()
+
+    allowed_methods = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE')
+    allowed_auth_types = ('basic', 'api_key', 'none')
+    allowed_outcomes = ('authenticated', 'unauthenticated')
+    if method not in allowed_methods:
+        method = ''
+    if auth_type not in allowed_auth_types:
+        auth_type = ''
+    if outcome not in allowed_outcomes:
+        outcome = ''
+    if not status.isdigit():
+        status = ''
+
+    query = ApiHistory.query
+    if path:
+        query = query.filter(_api_history_like(ApiHistory.path, path))
+    if actor:
+        query = query.filter(db.or_(
+            _api_history_like(ApiHistory.username, actor),
+            _api_history_like(ApiHistory.apikey_description, actor),
+        ))
+    if method:
+        query = query.filter(ApiHistory.method == method)
+    if status:
+        query = query.filter(ApiHistory.status_code == int(status))
+    if auth_type:
+        query = query.filter(ApiHistory.auth_type == auth_type)
+    if outcome == 'authenticated':
+        query = query.filter(ApiHistory.authenticated.is_(True))
+    elif outcome == 'unauthenticated':
+        query = query.filter(ApiHistory.authenticated.is_(False))
+
+    rows = (
+        query.order_by(ApiHistory.created_on.desc(), ApiHistory.id.desc())
+        .limit(limit)
+        .all()
+    )
+    for row in rows:
+        row.display_body = _api_history_body(row.request_body)
+        row.display_response = _api_history_body(row.response_body)
+
+    return render_template(
+        'admin/api_history.html',
+        rows=rows,
+        limit=limit,
+        truncated=len(rows) >= limit,
+        filters={
+            'path': path,
+            'actor': actor,
+            'method': method,
+            'status': status,
+            'auth_type': auth_type,
+            'outcome': outcome,
+        },
+    )
+
+
+@admin_bp.route('/system-activity', methods=['GET'])
+@login_required
+@operator_role_required
+def system_activity():
+    """Application setting and configuration changes."""
+    setting_name = (request.args.get('setting') or '').strip()[:64]
+    actor = (request.args.get('actor') or '').strip()[:128]
+    limit = Setting().get('max_history_records') or 1000
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 1000
+    limit = max(limit, 1)
+
+    query = SystemHistory.query
+    if setting_name:
+        query = query.filter(
+            _api_history_like(SystemHistory.setting_name, setting_name))
+    if actor:
+        query = query.filter(
+            _api_history_like(SystemHistory.username, actor))
+
+    rows = (
+        query.order_by(SystemHistory.created_on.desc(), SystemHistory.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+    return render_template(
+        'admin/system_activity.html',
+        rows=rows,
+        limit=limit,
+        truncated=len(rows) >= limit,
+        filters={
+            'setting': setting_name,
+            'actor': actor,
+        },
+    )
+
+
+# Names an Operator may change from the basic settings screen. PowerDNS
+# and authentication settings stay on their Administrator pages.
+_BASIC_SETTINGS = (
+    'account_name_extra_chars',
+    'allow_user_create_domain',
+    'allow_user_remove_domain',
+    'allow_user_export_domain',
+    'allow_user_view_history',
+    'auto_ptr',
+    'bg_domain_updates',
+    'custom_css',
+    'default_domain_table_size',
+    'default_record_table_size',
+    'delete_sso_accounts',
+    'custom_history_header',
+    'deny_domain_override',
+    'dnssec_admins_only',
+    'enable_api_rr_history',
+    'enforce_api_ttl',
+    'fullscreen_layout',
+    'gravatar_enabled',
+    'login_ldap_first',
+    'maintenance',
+    'max_history_records',
+    'otp_field_enabled',
+    'otp_force',
+    'pdns_api_timeout',
+    'pretty_ipv6_ptr',
+    'record_helper',
+    'record_quick_edit',
+    'session_timeout',
+    'site_name',
+    'ttl_options',
+    'verify_ssl_connections',
+    'verify_user_email',
+    'warn_session_timeout',
+)
+_BASIC_SETTING_NAMES = frozenset(_BASIC_SETTINGS)
+
+
+def _basic_setting_denied(setting):
+    if setting in _BASIC_SETTING_NAMES:
+        return None
+    return make_response(
+        jsonify({
+            'status': 'error',
+            'msg': 'You do not have permission to change this setting.',
+        }), 403)
+
+
 @admin_bp.route('/setting/basic', methods=['GET'])
 @login_required
 @operator_role_required
 def setting_basic():
-    settings = [
-        'account_name_extra_chars',
-        'allow_user_create_domain',
-        'allow_user_remove_domain',
-        'allow_user_view_history',
-        'auto_ptr',
-        'bg_domain_updates',
-        'custom_css',
-        'default_domain_table_size',
-        'default_record_table_size',
-        'delete_sso_accounts',
-        'custom_history_header',
-        'deny_domain_override',
-        'dnssec_admins_only',
-        'enable_api_rr_history',
-        'enforce_api_ttl',
-        'fullscreen_layout',
-        'gravatar_enabled',
-        'login_ldap_first',
-        'maintenance',
-        'max_history_records',
-        'otp_field_enabled',
-        'otp_force',
-        'pdns_api_timeout',
-        'preserve_history',
-        'pretty_ipv6_ptr',
-        'record_helper',
-        'record_quick_edit',
-        'session_timeout',
-        'site_name',
-        'ttl_options',
-        'verify_ssl_connections',
-        'verify_user_email',
-        'warn_session_timeout',
-    ]
-
-    return render_template('admin/setting/basic.html', settings=settings)
+    return render_template('admin/setting/basic.html', settings=_BASIC_SETTINGS)
 
 
 @admin_bp.route('/setting/basic/<path:setting>/edit', methods=['POST'])
 @login_required
 @operator_role_required
 def setting_basic_edit(setting):
+    denied = _basic_setting_denied(setting)
+    if denied is not None:
+        return denied
     jdata = request.json
     new_value = jdata['value']
     result = Setting().set(setting, new_value)
@@ -1408,6 +1675,9 @@ def setting_basic_edit(setting):
 @login_required
 @operator_role_required
 def setting_basic_toggle(setting):
+    denied = _basic_setting_denied(setting)
+    if denied is not None:
+        return denied
     result = Setting().toggle(setting)
     if (result):
         return make_response(
@@ -1427,22 +1697,38 @@ def setting_basic_toggle(setting):
 @login_required
 @admin_role_required
 def setting_pdns():
+    pdns_sources = {
+        name: Setting.deployment_source(name)
+        for name in ('pdns_api_url', 'pdns_api_key')
+    }
     if request.method == 'GET':
         pdns_api_url = Setting().get('pdns_api_url')
         pdns_api_key = Setting().get('pdns_api_key')
         return render_template('admin/setting/pdns.html',
+                               pdns_sources=pdns_sources,
                                pdns_api_url=pdns_api_url,
                                pdns_api_key=pdns_api_key)
     elif request.method == 'POST':
         pdns_api_url = request.form.get('pdns_api_url')
         pdns_api_key = request.form.get('pdns_api_key')
 
-        Setting().set('pdns_api_url', pdns_api_url)
-        Setting().set('pdns_api_key', pdns_api_key)
+        # Reject forged changes before saving either half of the connection.
+        for name, managed in pdns_sources.items():
+            if (managed and name in request.form
+                    and request.form[name] != Setting().get(name)):
+                abort(400, description='Deployment-managed PowerDNS settings are read-only.')
+        url_saved = (bool(pdns_sources['pdns_api_url'])
+                     or Setting().set('pdns_api_url', pdns_api_url))
+        key_saved = (bool(pdns_sources['pdns_api_key'])
+                     or Setting().set('pdns_api_key', pdns_api_key))
+        if not url_saved or not key_saved:
+            flash('Unable to save the PowerDNS API settings.', 'error')
 
-        return render_template('admin/setting/pdns.html',
-                               pdns_api_url=pdns_api_url,
-                               pdns_api_key=pdns_api_key)
+        return render_template(
+            'admin/setting/pdns.html',
+            pdns_sources=pdns_sources,
+            pdns_api_url=Setting().get('pdns_api_url'),
+            pdns_api_key=Setting().get('pdns_api_key'))
 
 
 @admin_bp.route('/setting/dns-records', methods=['GET', 'POST'])
@@ -1461,10 +1747,8 @@ def setting_records():
         rr = {}
         records = AppSettings.defaults['forward_records_allow_edit']
         for r in records:
-            fr[r] = True if request.form.get('fr_{0}'.format(
-                r.lower())) else False
-            rr[r] = True if request.form.get('rr_{0}'.format(
-                r.lower())) else False
+            fr[r] = bool(request.form.get(f'fr_{r.lower()}'))
+            rr[r] = bool(request.form.get(f'rr_{r.lower()}'))
 
         Setting().set('forward_records_allow_edit', json.dumps(fr))
         Setting().set('reverse_records_allow_edit', json.dumps(rr))
@@ -1526,14 +1810,13 @@ def create_template():
             if DomainTemplate.query.filter(
                     DomainTemplate.name == name).first():
                 flash(
-                    "A template with the name {0} already exists!".format(
-                        name), 'error')
+                    f"A template with the name {name} already exists!", 'error')
                 return redirect(url_for('admin.create_template'))
 
             t = DomainTemplate(name=name, description=description)
             result = t.create()
             if result['status'] == 'ok':
-                history = History(msg='Add zone template {0}'.format(name),
+                history = History(msg=f'Add zone template {name}',
                                   detail=json.dumps({
                                       'name': name,
                                       'description': description
@@ -1544,9 +1827,9 @@ def create_template():
             else:
                 flash(result['msg'], 'error')
                 return redirect(url_for('admin.create_template'))
-        except Exception as e:
-            current_app.logger.error(
-                'Cannot create zone template. Error: {0}'.format(e))
+        except Exception:
+            current_app.logger.exception(
+                'Cannot create zone template. Error: ')
             current_app.logger.debug(traceback.format_exc())
             abort(500)
 
@@ -1574,13 +1857,13 @@ def create_template_from_zone():
                     'status':
                         'error',
                     'msg':
-                        'A template with the name {0} already exists!'.format(name)
+                        f'A template with the name {name} already exists!'
                 }), 409)
 
         t = DomainTemplate(name=name, description=description)
         result = t.create()
         if result['status'] == 'ok':
-            history = History(msg='Add zone template {0}'.format(name),
+            history = History(msg=f'Add zone template {name}',
                               detail=json.dumps({
                                   'name': name,
                                   'description': description
@@ -1598,12 +1881,12 @@ def create_template_from_zone():
                 if rrsets:
                     for r in rrsets:
                         name = '@' if r['name'] == domain_name + '.' else r[
-                            'name'].replace('.{}.'.format(domain_name), '')
+                            'name'].replace(f'.{domain_name}.', '')
                         for record in r['records']:
                             t_record = DomainTemplateRecord(
                                 name=name,
                                 type=r['type'],
-                                status=False if record['disabled'] else True,
+                                status=not record['disabled'],
                                 ttl=r['ttl'],
                                 data=record['content'])
                             records.append(t_record)
@@ -1632,9 +1915,9 @@ def create_template_from_zone():
                     'status': 'error',
                     'msg': result['msg']
                 }), 500)
-    except Exception as e:
-        current_app.logger.error(
-            'Cannot create template from zone. Error: {0}'.format(e))
+    except Exception:
+        current_app.logger.exception(
+            'Cannot create template from zone. Error: ')
         current_app.logger.debug(traceback.format_exc())
         return make_response(
             jsonify({
@@ -1672,9 +1955,9 @@ def edit_template(template):
                                    editable_records=records_allow_to_edit,
                                    quick_edit=quick_edit,
                                    ttl_options=ttl_options)
-    except Exception as e:
-        current_app.logger.error(
-            'Cannot open zone template page. DETAIL: {0}'.format(e))
+    except Exception:
+        current_app.logger.exception(
+            'Cannot open zone template page. DETAIL: ')
         current_app.logger.debug(traceback.format_exc())
         abort(500)
     return redirect(url_for('admin.templates'))
@@ -1684,6 +1967,7 @@ def edit_template(template):
                 methods=['POST'],
                 strict_slashes=False)
 @login_required
+@operator_role_required
 def apply_records(template):
     try:
         jdata = request.json
@@ -1712,18 +1996,17 @@ def apply_records(template):
             jdata.pop('_csrf_token',
                       None)  # don't store csrf token in the history.
             history = History(
-                msg='Apply zone template record changes to zone template {0}'
-                .format(template),
+                msg=f'Apply zone template record changes to zone template {template}'
+                ,
                 detail=json.dumps(jdata),
                 created_by=current_user.username)
             history.add()
             return make_response(jsonify(result), 200)
         else:
             return make_response(jsonify(result), 400)
-    except Exception as e:
-        current_app.logger.error(
-            'Cannot apply record changes to the template. Error: {0}'.format(
-                e))
+    except Exception:
+        current_app.logger.exception(
+            'Cannot apply record changes to the template. Error: ')
         current_app.logger.debug(traceback.format_exc())
         return make_response(
             jsonify({
@@ -1743,7 +2026,7 @@ def delete_template(template):
             result = t.delete_template()
             if result['status'] == 'ok':
                 history = History(
-                    msg='Deleted zone template {0}'.format(template),
+                    msg=f'Deleted zone template {template}',
                     detail=json.dumps({'name': template}),
                     created_by=current_user.username)
                 history.add()
@@ -1751,9 +2034,9 @@ def delete_template(template):
             else:
                 flash(result['msg'], 'error')
                 return redirect(url_for('admin.templates'))
-    except Exception as e:
-        current_app.logger.error(
-            'Cannot delete template. Error: {0}'.format(e))
+    except Exception:
+        current_app.logger.exception(
+            'Cannot delete template. Error: ')
         current_app.logger.debug(traceback.format_exc())
         abort(500)
     return redirect(url_for('admin.templates'))
@@ -1836,7 +2119,7 @@ def validateURN(value):
     nid = prefix[1]
     nss = value.replace(urn + ":" + nid + ":", "")
 
-    if not urn.lower() == "urn":
+    if urn.lower() != "urn":
         current_app.logger.warning(urn + ' contains invalid characters ')
         return False
     if not re.match(NID_PATTERN, nid.lower()):

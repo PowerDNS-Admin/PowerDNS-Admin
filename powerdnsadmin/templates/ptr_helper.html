@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% set active_page = "ptr_helper" %}
+{% set page_title = "PTR Helper" %}
+{% block title %}<title>PTR Helper - {{ SITE_NAME }}</title>{% endblock %}
+
+{% block content %}
+<section class="content">
+    <div class="container-fluid">
+        <div class="card">
+            <div class="card-body">
+                <form method="get" action="{{ url_for('ptr.helper') }}">
+                    <label class="form-label" for="ptr-address">IPv4 or IPv6 address</label>
+                    <div class="input-group">
+                        <input class="form-control" id="ptr-address" name="address" type="text"
+                               value="{{ address }}" placeholder="192.0.2.129 or 2001:db8::42"
+                               autocapitalize="off" spellcheck="false" maxlength="45" required>
+                        <button class="btn btn-primary" type="submit">Look up</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+        {% for category, message in get_flashed_messages(with_categories=true, category_filter=['success', 'warning']) %}
+            <div class="alert alert-{{ category }}" role="status">{{ message }}</div>
+        {% endfor %}
+        {% if error %}
+            <div class="alert alert-danger" role="alert">{{ error }}</div>
+        {% endif %}
+        {% if result %}
+            <div class="card">
+                <div class="card-body">
+                    <dl class="mb-3">
+                        <dt>Reverse name</dt>
+                        <dd class="font-monospace text-break">{{ result.owner }}</dd>
+                        {% if result.zone %}
+                            <dt>Destination zone</dt>
+                            <dd><a class="text-break" href="{{ url_for('domain.domain', domain_name=result.zone.name) }}">{{ result.zone.name }}</a></dd>
+                            {% if result.record_name != result.owner %}
+                                <dt>Delegated record name</dt>
+                                <dd class="font-monospace text-break">{{ result.record_name }}</dd>
+                            {% endif %}
+                        {% endif %}
+                    </dl>
+                    {% if result.issue %}
+                        <p class="text-warning-emphasis">{{ result.issue }}</p>
+                    {% endif %}
+                    {% if result.rrset and not can_write %}
+                        <h2 class="h6">Existing PTR records</h2>
+                        <ul class="list-unstyled">
+                            {% for record in result.rrset.records %}
+                                <li class="text-break">
+                                    <span class="font-monospace">{{ record.content }}</span>
+                                    <span class="text-body-secondary">TTL {{ result.rrset.ttl }} s{% if record.disabled %}, disabled{% endif %}</span>
+                                </li>
+                            {% endfor %}
+                        </ul>
+                    {% elif result.zone and not result.issue and not result.rrset %}
+                        <p>No PTR record exists in this zone.</p>
+                        {% if not can_write %}
+                            <p>PTR creation is unavailable for this zone.</p>
+                        {% endif %}
+                    {% endif %}
+
+                    {% set other_zones = result.candidates | reject('equalto', result.zone.name if result.zone else none) | list %}
+                    {% if other_zones %}
+                        <h2 class="h6">Other matching zones</h2>
+                        <ul class="mb-0">
+                            {% for zone in other_zones %}
+                                <li><a class="text-break" href="{{ url_for('domain.domain', domain_name=zone) }}">{{ zone }}</a>
+                                    {% if zone in result.classless_candidates %}<span class="text-body-secondary"> · Delegation unconfirmed</span>{% endif %}
+                                </li>
+                            {% endfor %}
+                        </ul>
+                    {% elif not result.zone and not result.issue %}
+                        <p class="mb-0">No matching zone is available.</p>
+                    {% endif %}
+                </div>
+            </div>
+            {% if can_write %}
+                <form method="post" action="{{ url_for('ptr.helper') }}" class="card">
+                    <div class="card-body">
+                        <h2 class="h5">{{ "Edit PTR records" if result.rrset else "Create PTR record" }}</h2>
+                        <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+                        <input type="hidden" name="address" value="{{ address }}">
+                        <input type="hidden" name="zone" value="{{ result.zone.name }}">
+                        <input type="hidden" name="record_name" value="{{ result.record_name }}">
+                        <input type="hidden" name="revision" value="{{ revision }}">
+                        <div class="row g-3 mb-3">
+                            <div class="col-md">
+                                {% for target in targets %}
+                                    <div class="mb-2">
+                                        <label class="form-label" for="ptr-target-{{ loop.index }}">
+                                            Target hostname{% if targets|length > 1 %} {{ loop.index }}{% endif %}
+                                            {% if result.rrset and result.rrset.records[loop.index0] is defined and result.rrset.records[loop.index0].disabled %}(disabled){% endif %}
+                                        </label>
+                                        <input class="form-control" id="ptr-target-{{ loop.index }}" name="target" type="text"
+                                               value="{{ target }}" placeholder="host.example.com."
+                                               autocapitalize="off" spellcheck="false" maxlength="254" required>
+                                    </div>
+                                {% endfor %}
+                            </div>
+                            <div class="col-md-3">
+                                <label class="form-label" for="ptr-ttl">{{ "Shared TTL" if targets|length > 1 else "TTL" }}</label>
+                                <select class="form-select" id="ptr-ttl" name="ttl">
+                                    {% for ttl, label in ttl_options %}
+                                        <option value="{{ ttl }}"{% if selected_ttl == ttl|string %} selected{% endif %}>{{ label }}</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                        </div>
+                        <button class="btn btn-primary" type="submit">{{ "Save changes" if result.rrset else "Create PTR" }}</button>
+                    </div>
+                </form>
+            {% endif %}
+        {% endif %}
+    </div>
+</section>
+{% endblock %}

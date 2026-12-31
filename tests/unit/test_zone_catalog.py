@@ -3,6 +3,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+from lxml import html
+
+from powerdnsadmin.models.account import Account
+from powerdnsadmin.models.base import db
 from powerdnsadmin.models.domain import Domain
 from powerdnsadmin.models.user import User
 
@@ -41,10 +46,16 @@ def test_zone_creation_without_catalog_is_backward_compatible(initial_data,
     with app.app_context():
         admin_id = User.query.filter_by(
             username=app.config['TEST_ADMIN_USER']).one().id
+        account = Account(name='zone-form-account')
+        db.session.add(account)
+        db.session.add(Domain(name='zone-form-existing.example', type='Native', serial=1))
+        db.session.commit()
+        account_id, account_name = account.id, account.name
 
     with client.session_transaction() as session:
         session['_user_id'] = str(admin_id)
         session['_fresh'] = True
+        session['session_version'] = 0
 
     form_response = client.get('/domain/add')
     csrf_token = re.search(
@@ -61,14 +72,28 @@ def test_zone_creation_without_catalog_is_backward_compatible(initial_data,
         'accountid': '0',
     }
 
-    with patch.object(
-            Domain, 'add',
-            return_value={'status': 'error', 'msg': 'expected test response'}
-    ) as add_zone:
-        response = client.post('/domain/add', data=form_data)
+    with (
+        patch.object(Domain, 'add', return_value={'status': 'error', 'msg': 'expected test response'}) as add_zone,
+        patch.object(Domain, 'assoc_account', return_value={'status': 'ok'}) as change_account,
+    ):
+        change_url = '/domain/setting/zone-form-existing.example/change_account'
+        change_form = {'_csrf_token': csrf_token}
+        for value in ('1.0', '-1', '2147483648', str(account_id + 1)):
+            response = client.post('/domain/add', data={**form_data, 'accountid': value})
+            assert response.status_code == 400
+            response = client.post(change_url, data={**change_form, 'accountid': value})
+            assert response.status_code == 400
+        add_zone.assert_not_called()
+        change_account.assert_not_called()
 
-    assert response.status_code == 400
-    assert add_zone.call_args.kwargs['catalog_name'] is None
+        for value, expected_id, expected_name in [('0', 0, ''), (str(account_id), account_id, account_name)]:
+            response = client.post('/domain/add', data={**form_data, 'accountid': value})
+            assert response.status_code == 400
+            assert add_zone.call_args.kwargs['catalog_name'] is None
+            assert add_zone.call_args.kwargs['account_name'] == expected_name
+            response = client.post(change_url, data={**change_form, 'accountid': value})
+            assert response.status_code == 302
+            assert change_account.call_args.args == (expected_id,)
 
 
 def test_powerdns_payload_omits_unselected_catalog(app):
@@ -118,3 +143,62 @@ def test_catalog_templates_use_adminlte_4_and_bootstrap_5_markup():
         in domain_setting
     )
     assert 'name="domain_catalog" class="form-control"' not in domain_setting
+
+
+@pytest.mark.parametrize(('zone_type', 'has_member'), [
+    ('Producer', True),
+    ('Producer', False),
+    ('Native', False),
+])
+def test_catalog_members_are_visible_outside_unsaved_changes_banner(
+        initial_data, app, client, zone_type, has_member):
+    zone_name = f'catalog-{zone_type.lower()}-{int(has_member)}.invalid'
+    with app.app_context():
+        zone = Domain(name=zone_name, type=zone_type)
+        db.session.add(zone)
+        if has_member:
+            member = Domain(name='example.org', type='Master')
+            member.catalog = zone.name
+            db.session.add(member)
+        db.session.commit()
+        admin = User.query.filter_by(
+            username=app.config['TEST_ADMIN_USER']).one()
+        admin_id = admin.id
+        session_version = admin.session_version or 0
+
+    with client.session_transaction() as session:
+        session['_user_id'] = str(admin_id)
+        session['_fresh'] = True
+        session['session_version'] = session_version
+
+    with patch('powerdnsadmin.routes.domain.Record.get_rrsets', return_value=[{
+        'name': zone_name + '.', 'type': 'SOA', 'ttl': 3600,
+        'comments': [], 'records': [{
+            'content': 'ns.invalid. hostmaster.invalid. 1 3600 600 86400 60',
+            'disabled': False,
+        }],
+    }]):
+        response = client.get('/domain/' + zone_name)
+
+    assert response.status_code == 200
+    document = html.fromstring(response.data)
+    banner = document.get_element_by_id('unsaved-changes-banner')
+    assert banner.get('aria-hidden') == 'true'
+    cards = document.xpath('//*[@id="catalog-members-card"]')
+    if zone_type != 'Producer':
+        assert not cards
+        return
+
+    assert len(cards) == 1
+    card = cards[0]
+    assert not card.xpath('ancestor::*[@aria-hidden="true" or @hidden]')
+    assert card.xpath(
+        'ancestor::*[contains(concat(" ", normalize-space(@class), " "), '
+        '" app-content ")]')
+    rows = card.xpath('.//tbody/tr')
+    assert len(rows) == int(has_member)
+    if has_member:
+        assert rows[0].xpath('.//a[normalize-space(.)="example.org"]/@href') == [
+            '/domain/example.org']
+        assert rows[0].xpath('.//a[normalize-space(.)="Zone Settings"]')
+        assert rows[0].xpath('.//a[normalize-space(.)="Zone Changelog"]')
