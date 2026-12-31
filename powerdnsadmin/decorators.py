@@ -547,6 +547,22 @@ def apikey_is_admin(f):
     return decorated_function
 
 
+def apikey_is_operator(f):
+    """
+    Grant access if user is in Operator role or higher
+    """
+
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if g.apikey.role.name not in ['Administrator', 'Operator']:
+            msg = "Apikey {0} does not have enough privileges"
+            current_app.logger.error(msg.format(g.apikey.id))
+            raise NotEnoughPrivileges()
+        return f(*args, **kwargs)
+
+    return decorated_function
+
+
 def apikey_can_access_domain(f):
     """
     Grant access if:

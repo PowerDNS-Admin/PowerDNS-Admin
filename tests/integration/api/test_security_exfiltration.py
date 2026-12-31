@@ -90,6 +90,13 @@ def api_security_data(app, initial_data):
         administrator_plain_key = administrator_key.plain_key
         administrator_key.create()
 
+        operator_key = ApiKey(
+            desc='security-operator-key',
+            role_name='Operator',
+        )
+        operator_plain_key = operator_key.plain_key
+        operator_key.create()
+
         data = {
             'operator_headers': basic_auth_headers(
                 operator_username, operator_password),
@@ -100,6 +107,8 @@ def api_security_data(app, initial_data):
             'scoped_key_headers': apikey_headers(scoped_plain_key),
             'administrator_key_headers': apikey_headers(
                 administrator_plain_key),
+            'operator_key_headers': apikey_headers(
+                operator_plain_key),
             'scoped_key_id': scoped_key.id,
             'mixed_scope_key_id': mixed_scope_key.id,
             'mixed_scope_key_hash': mixed_scope_key.key,
@@ -118,6 +127,7 @@ def api_security_data(app, initial_data):
                 'ordinary-user-visible-key',
                 'mixed-tenant-key',
                 'security-administrator-key',
+                'security-operator-key',
                 'allowed-operator-key'):
             key = ApiKey.query.filter_by(description=description).first()
             if key is not None:
@@ -443,6 +453,42 @@ def test_user_apikey_cannot_read_server_metadata(
     response = client.get(
         path,
         headers=api_security_data['scoped_key_headers'],
+    )
+
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize('path', [
+    pytest.param('/api/v1/servers', id='server-list'),
+    pytest.param('/api/v1/servers/localhost', id='server-detail'),
+])
+def test_operator_apikey_can_read_server_metadata(
+        path, client, api_security_data, monkeypatch):
+    monkeypatch.setattr(
+        'powerdnsadmin.routes.api.helper.forward_request',
+        lambda: ForwardResponse(content=b'{"id":"localhost"}'),
+    )
+
+    response = client.get(
+        path,
+        headers=api_security_data['operator_key_headers'],
+    )
+
+    assert response.status_code == 200
+    assert response.get_data(as_text=True) == '{"id":"localhost"}'
+
+
+def test_operator_apikey_cannot_update_server_metadata(
+        client, api_security_data, monkeypatch):
+    monkeypatch.setattr(
+        'powerdnsadmin.routes.api.helper.forward_request',
+        lambda: pytest.fail('server metadata must not be forwarded'),
+    )
+
+    response = client.put(
+        '/api/v1/servers/localhost/config',
+        headers=api_security_data['operator_key_headers'],
+        json={'config': []},
     )
 
     assert response.status_code == 401

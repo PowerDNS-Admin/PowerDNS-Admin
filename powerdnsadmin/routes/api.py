@@ -21,6 +21,7 @@ from ..decorators import (
     apikey_can_create_domain,
     apikey_can_remove_domain,
     apikey_is_admin,
+    apikey_is_operator,
     apikey_or_basic_auth,
     callback_if_request_body_contains_key,
     establish_api_identity,
@@ -1415,7 +1416,7 @@ def api_get_zones(server_id):
 
 @api_bp.route('/servers', methods=['GET'])
 @apikey_auth
-@apikey_is_admin
+@apikey_is_operator
 def api_server_forward():
     resp = helper.forward_request()
     return resp.content, resp.status_code, resp.headers.items()
@@ -1423,7 +1424,7 @@ def api_server_forward():
 
 @api_bp.route('/servers/<string:server_id>', methods=['GET'])
 @apikey_auth
-@apikey_is_admin
+@apikey_is_operator
 def api_server_config_forward(server_id):
     resp = helper.forward_request()
     return resp.content, resp.status_code, resp.headers.items()
